@@ -104,8 +104,9 @@ async def main():
     n=P.n
     await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(1); await th(s,"input keyevent KEYCODE_APP_SWITCH"); await asyncio.sleep(3)
     await th(shot,"5-recents"); print("before swipe",await th(recent))
-    await th(s,"input swipe 540 1200 540 100 250"); await asyncio.sleep(4)
-    if await th(recent): await th(s,"input swipe 540 1400 540 300 120"); await asyncio.sleep(3)
+    for y0,y1,ms in ((1300,100,250),(1500,200,150),(1000,50,120),(1700,300,400),(1200,20,80)):
+        await th(s,f"input swipe 540 {y0} 540 {y1} {ms}"); await asyncio.sleep(3)
+        if not await th(recent): break
     left=await th(recent); await th(shot,"5b"); ok("swiped out of recents",not left,left); await th(s,"input keyevent KEYCODE_HOME")
     await asyncio.sleep(6); ok("still works after swipe",(r:=await fetch()).startswith("ok"),r+f" links {P.n-n}")
     for i in range(2):
@@ -119,9 +120,9 @@ async def main():
     print("deep sleep:",(await th(s,"dumpsys deviceidle force-idle")).strip()); await asyncio.sleep(30)
     r=[await fetch() for _ in range(3)]; ok("works in deep sleep",all(x.startswith("ok") for x in r),r)
     await th(s,"dumpsys deviceidle unforce"); await th(s,"dumpsys battery reset")
-    n=P.n; wifi=(P.reports[-1:] or [{}])[0].get("network_type")=="wifi"; print("on wifi:",wifi); await th(s,"svc wifi "+("disable" if wifi else "enable") + ("" if wifi else "; svc data disable")); t=time.time(); up=await until(lambda:P.n>n and P.cur,40); ok("network change",up,"%.1fs"%(time.time()-t))
-    if up: await asyncio.sleep(2); ok("traffic after network change",(r:=await fetch()).startswith("ok"),r)
-    await th(s,"svc wifi enable; svc data enable"); await asyncio.sleep(12); await until(lambda:P.cur,30)
+    n=P.n; await th(s,"cmd connectivity airplane-mode enable"); gone=await until(lambda:P.cur is None,40); await asyncio.sleep(5)
+    await th(s,"cmd connectivity airplane-mode disable"); t=time.time(); up=await until(lambda:P.n>n and P.cur,90); ok("flight mode off: back by itself",up,f"noticed offline: {gone}, back in %.0fs"%(time.time()-t))
+    await asyncio.sleep(3); ok("traffic after flight mode",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(10); await until(lambda:P.cur,30)
     # self update
     await th(s,f"appops set {PK} REQUEST_INSTALL_PACKAGES allow")
     def offer(v): b=open(v,"rb").read(); c=int(re.sub(r"\D","",v))+1000; VER.clear(); VER.update(latest=c,name=v,url=f"http://10.0.2.2:8080/{v}",sha256=hashlib.sha256(b).hexdigest(),size=len(b))
@@ -129,6 +130,7 @@ async def main():
     j=json.dumps({"update":True}).encode(); n=P.n; P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(10); await th(shot,"6-update")
     print("tap",code()==1002 or await th(tap,"Update","Install")); ok("update 1 installed",await until(lambda:code()==1002,60),code())
     ok("reconnects after update",await until(lambda:P.n>n and P.cur,60)); await asyncio.sleep(4)
+    await asyncio.sleep(40)  # Android allows one silent update per 30 seconds
     offer("v3.apk"); await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(2); n=P.n
     P.cur and P.cur[1].write(H.pack(6,0,len(j))+j)
     sdk=int((await th(s,"getprop ro.build.version.sdk")).strip()); done=await until(lambda:code()==1003,40)
@@ -137,7 +139,7 @@ async def main():
     ok("traffic at the end",(r:=await fetch()).startswith("ok"),r)
     await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3); await th(shot,"7-end")
     cr=await th(s,"logcat -d -b crash"); ok("no crash","nodemax" not in cr,cr[:1500])
-    n=P.n; await th(sh,"reboot"); await until(lambda:P.cur is None,30); t0=time.time(); await th(sh,"wait-for-device",300)
+    n=P.n; await th(sh,"reboot"); await until(lambda:P.cur is None,30); t0=time.time(); await th(lambda:sh("wait-for-device",t=300))
     ok("comes back after a phone restart",await until(lambda:P.n>n and P.cur,240),"%.0fs"%(time.time()-t0)); await th(sh,"root"); await asyncio.sleep(3)
     print("log:",(await th(s,f"cat /data/data/{PK}/files/app.log"))[-1500:])
     print("RESULT",("FAILED "+str(FAILS)) if FAILS else "ALL PASSED",flush=True); os._exit(1 if FAILS else 0)

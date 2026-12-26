@@ -821,6 +821,19 @@ public class MainActivity extends Activity {
             });
             a.addView(upb);
         }
+        final LinearLayout more = new LinearLayout(this);
+        more.setOrientation(LinearLayout.VERTICAL);
+        more.setVisibility(View.GONE);
+        final Button moreB = button("More", 1);
+        moreB.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                more.setVisibility(View.VISIBLE);
+                moreB.setVisibility(View.GONE);
+            }
+        });
+        a.addView(moreB);
+        a.addView(more);
         Button pol = button("Privacy policy", 1);
         pol.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -828,7 +841,7 @@ public class MainActivity extends Activity {
                 openUrl(App.SERVER + "/privacy");
             }
         });
-        a.addView(pol);
+        more.addView(pol);
         Button diag = button("Copy details for support", 1);
         diag.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -840,7 +853,7 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        a.addView(diag);
+        more.addView(diag);
         Button out = button("Sign out", 1);
         out.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -857,7 +870,7 @@ public class MainActivity extends Activity {
                 signOutLocal();
             }
         });
-        a.addView(out);
+        more.addView(out);
         Button del = button("Delete my account", 2);
         del.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -865,7 +878,7 @@ public class MainActivity extends Activity {
                 deleteDialog();
             }
         });
-        a.addView(del);
+        more.addView(del);
         page.addView(a);
 
         me = null;
