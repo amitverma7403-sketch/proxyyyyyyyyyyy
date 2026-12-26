@@ -16,11 +16,12 @@ import android.os.SystemClock;
 /**
  * Brings sharing back when a phone kills the app (swiped away from recents, memory cleaner, crash), as long as the
  * person left it connected. Two independent helpers do it, because phone makers block different ones:
- * an alarm (seconds after a swipe, then every 15 minutes) and a system job (every 15 minutes, survives a reboot).
+ * an alarm (seconds after a swipe, then every 5 minutes) and a system job (every 15 minutes, survives a reboot).
  * "Force stop" in Android settings blocks both on purpose; then the app has to be opened once.
  */
 final class KeepAlive {
-    static final long EVERY = 15 * 60 * 1000L;
+    static final long EVERY = 5 * 60 * 1000L;        // also notices a link that the mobile network silently dropped
+    private static final long JOB = 15 * 60 * 1000L;  // the shortest Android allows
 
     private KeepAlive() {
     }
@@ -66,7 +67,7 @@ final class KeepAlive {
         try {
             JobScheduler js = (JobScheduler) c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js.getPendingJob(78) == null) {
-                js.schedule(new JobInfo.Builder(78, new ComponentName(c, Job.class)).setPeriodic(EVERY).setPersisted(true).build());
+                js.schedule(new JobInfo.Builder(78, new ComponentName(c, Job.class)).setPeriodic(JOB).setPersisted(true).build());
             }
         } catch (Throwable e) {
             MainActivity.note(c, "job: " + e);

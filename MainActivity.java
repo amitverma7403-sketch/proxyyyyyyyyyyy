@@ -494,6 +494,7 @@ public class MainActivity extends Activity {
         }
         if ("home".equals(screen)) {
             loadMe();
+            autoConnect();
         }
         Intent ask = Updater.waiting;
         if (ask != null) {  // the install window could not open earlier
@@ -554,10 +555,11 @@ public class MainActivity extends Activity {
         String rate = "₹" + (ratePaise / 100);
         String[] points = {
                 App.COMMERCIAL ? "When you tap Connect, NodeMax sends other customers' internet traffic through this phone. It leaves from your IP address."
-                        : "When you tap Connect, internet traffic from your NodeMax server goes out through this phone and leaves from its IP address.",
+                        : "While connected, internet traffic from your NodeMax server goes out through this phone and leaves from its IP address.",
                 App.COMMERCIAL ? "This uses your mobile data or Wi-Fi. You earn " + rate + " for every GB your phone carries."
                         : "This uses the phone's mobile data or Wi-Fi. Each byte crosses the phone twice (in and out), so data use is about double the traffic carried.",
-                "You are in control. Tap Disconnect at any time and nothing runs.",
+                App.COMMERCIAL ? "You are in control. Tap Disconnect at any time and nothing runs."
+                        : "The app connects by itself after you sign in and whenever you open it. Tap Disconnect and it stays off until you tap Connect.",
                 "Banking, payment and adult sites are blocked on the network.",
                 "To run the service the app sends NodeMax the name and number you enter, your phone model, Android version, battery level, network type, carrier and IP address.",
                 "The app does not read your contacts, messages, photos or files."};
@@ -593,7 +595,7 @@ public class MainActivity extends Activity {
         LinearLayout c = card();
         String[] points = {
                 "Notifications: the \"sharing is on\" notice while the app runs, plus service messages.",
-                "Internet and running in the background: needed to carry traffic, and only after you tap Connect. Tap Disconnect and nothing runs."};
+                "Internet and running in the background: needed to carry traffic while you are connected. Tap Disconnect and nothing runs."};
         for (String p : points) {
             TextView tv = text("•  " + p, 15, TEXT, false);
             tv.setPadding(0, dp(7), 0, dp(7));
@@ -1122,6 +1124,7 @@ public class MainActivity extends Activity {
         me = null;
         refresh();
         loadMe();
+        autoConnect();
         checkUpdate(false);
     }
 
@@ -1365,6 +1368,18 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private long autoAt = 0;
+
+    /** Opening the app is enough to be connected, unless the person switched it off with Disconnect. */
+    private void autoConnect() {
+        if (App.COMMERCIAL || enabled() || busy || sp.getBoolean("user_off", false) || sp.getString("mtoken", "").length() == 0
+                || System.currentTimeMillis() - autoAt < 15000) {
+            return;
+        }
+        autoAt = System.currentTimeMillis();
+        connect();
+    }
+
     private boolean enabled() {
         return sp.getBoolean("enabled", false);
     }
@@ -1481,10 +1496,12 @@ public class MainActivity extends Activity {
             return;
         }
         if (enabled()) {
+            sp.edit().putBoolean("user_off", true).apply();  // their choice: no automatic connect until they tap Connect
             stopTunnel();
             refresh();
             return;
         }
+        sp.edit().remove("user_off").apply();
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != 0
                 && !sp.getBoolean("asked_notify", false)) {
             // Android shows its own question. The answer does not block connecting.

@@ -9,14 +9,14 @@ def ok(n,c,x=""):
     if not c: FAILS.append(n)
 VER={"latest":0}
 class Phone:
-    cur=None; n=0; reports=[]; upd=[]; loads={}; pend={}; got={}; ends={}; sid=0
+    gone=False; cur=None; n=0; reports=[]; upd=[]; loads={}; pend={}; got={}; ends={}; sid=0
 P=Phone
 async def client(r,w):
     try:
         head=(await r.readuntil(b"\r\n\r\n")).decode("latin-1"); m,u=head.split(" ")[:2]
         cl=int((re.search(r"content-length: (\d+)",head,re.I) or [0,0])[1]); body=await r.readexactly(cl) if cl else b""
         if u.startswith("/agent/link"):
-            if "tok1" not in head: w.write(b"HTTP/1.1 401 x\r\nX-NodeMax-Link: 1\r\n\r\n"); w.close(); return
+            if "tok1" not in head or P.gone: w.write(b"HTTP/1.1 401 x\r\nX-NodeMax-Link: 1\r\n\r\n"); w.close(); return
             w.write(b"HTTP/1.1 101 Switching\r\nX-NodeMax-Link: 1\r\n\r\n"); P.cur=(r,w); P.n+=1; me=P.cur
             try:
                 while True:
@@ -105,7 +105,7 @@ async def main():
     await th(s,f"input tap {c1-30} {(b1+d1)//2}"); await th(s,"input keyevent KEYCODE_MOVE_END"); await th(s,"input keyevent "+" ".join(["67"]*11)); await th(s,"input text 9999999999"); await th(s,"input keyevent 111"); await asyncio.sleep(1)
     await th(tap,"Continue"); await asyncio.sleep(2)
     if hint: await th(shot,"1c-differs"); ok("asks when number is not the SIM's",bool(await th(tap,"Keep 9999999999")))
-    await asyncio.sleep(3); await th(shot,"2-home"); await th(tap,"Connect"); await asyncio.sleep(4)
+    await asyncio.sleep(3); await th(shot,"2-home"); await asyncio.sleep(2)
     await th(shot,"3-battery"); ok("battery question shown",bool(await th(tap,"Allow","ALLOW")))
     ok("link up",await until(lambda:P.cur,20)); await asyncio.sleep(3); print("report",json.dumps(P.reports[-1:]))
     ok("traffic",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(2); await th(shot,"4-connected")
@@ -131,6 +131,21 @@ async def main():
     n=P.n; await th(s,"cmd connectivity airplane-mode enable"); gone=await until(lambda:P.cur is None,40); await asyncio.sleep(5)
     await th(s,"cmd connectivity airplane-mode disable"); t=time.time(); up=await until(lambda:P.n>n and P.cur,90); ok("flight mode off: back by itself",up,f"noticed offline: {gone}, back in %.0fs"%(time.time()-t))
     await asyncio.sleep(20); await until(lambda:P.cur,30); ok("traffic after flight mode",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(10); await until(lambda:P.cur,30)
+    # 20 at a time for two minutes, with site names that never resolve in between
+    good=bad=0; e=time.time()+120; slow=0
+    async def one():
+        nonlocal good,bad,slow
+        while time.time()<e:
+            t=time.time(); x=await fetch(20000); slow=max(slow,time.time()-t)
+            if x.startswith("ok"): good+=1
+            else: bad+=1; print("load:",x)
+            await asyncio.sleep(.3)
+    n0=P.n; await asyncio.gather(*[one() for _ in range(20)]); ok("20 at once for 2 minutes",bad==0 and good>300 and P.n==n0,(good,bad,"slowest %.1fs"%slow,"reconnects",P.n-n0)); print("diag",P.reports[-1].get("diag"))
+    # auto connect rules
+    await th(s,"input keyevent 224"); await th(s,"wm dismiss-keyguard"); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3); await th(tap,"Disconnect"); ok("Disconnect works",await until(lambda:P.cur is None,10))
+    await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(16); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(6); ok("stays off after Disconnect",P.cur is None)
+    await th(tap,"Connect"); ok("Connect works",await until(lambda:P.cur,20)); await asyncio.sleep(2)
+    Phone.gone=True; P.cur[1].close(); await asyncio.sleep(8); Phone.gone=False; await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(16); await th(s,f"am start -n {PK}/.MainActivity"); ok("deleted in the panel: opening the app connects again",await until(lambda:P.cur,20)); await asyncio.sleep(3)
     if hint: ok("report carries the SIM number",P.reports[-1].get("sim_number")=="5551234567",P.reports[-1].get("sim_number"))
     ok("report carries the build",P.reports[-1].get("app_code")==1001)
     # update from the app with ONE tap, starting without the "install apps" permission

@@ -37,7 +37,7 @@ import java.net.URL;
 /**
  * Runs while the person has tapped Connect. It keeps this phone linked to the NodeMax server through Link: one quiet
  * connection that the server uses for traffic, status questions and messages. Nothing in here wakes the phone on a
- * timer except a safety check every 15 minutes (KeepAlive).
+ * timer except a safety check every 5 minutes (KeepAlive).
  */
 public class NodeService extends Service {
     static volatile String status = "Stopped";
@@ -46,6 +46,7 @@ public class NodeService extends Service {
     static volatile String lastLog = "";
     static final String CHECK = "check";          // nudge from KeepAlive
     static volatile Link link = null;             // the direct link while it is running
+    static volatile int quiet = 240;              // the server never leaves the link silent for longer than this (seconds)
     static volatile boolean managed = false;      // the server runs the update queue, so this phone waits for its turn
     static volatile long carriedToday = 0;        // traffic carried today, counted by the server
     static volatile long carriedAt = 0;           // Link.carried when the server last said so
@@ -96,9 +97,9 @@ public class NodeService extends Service {
         KeepAlive.on(this);
         if (intent != null && CHECK.equals(intent.getAction())) {
             Link l = link;
-            if (l != null && l.up && System.currentTimeMillis() - l.lastRx > 11 * 60000L) {
+            if (l != null && l.up && System.currentTimeMillis() - l.lastRx > (quiet + 100) * 1000L) {
                 MainActivity.note(this, "link silent for too long, reconnecting");
-                l.stop();  // the server speaks at least every 5 minutes, so this link is dead
+                l.stop();  // the server speaks at least that often, so this link is dead
             }
             kick();
         }
@@ -408,7 +409,7 @@ public class NodeService extends Service {
     }
 
     private void removed(SharedPreferences sp) {
-        status = "Disconnected by the server. Open the app and tap Connect.";
+        status = "Removed in the panel. Open the app to connect again.";
         sp.edit().putBoolean("enabled", false).apply();
         updateNotification(status);
         KeepAlive.off(this);
@@ -440,6 +441,7 @@ public class NodeService extends Service {
             }
             settings(m);
             managed = m.optBoolean("managed");
+            quiet = Math.max(60, Math.min(600, m.optInt("quiet", 280)));
             carriedAt = l.carried.get();
             carriedToday = m.optLong("carried_today", carriedToday);
             publicIp = m.optString("ip", publicIp);
@@ -568,6 +570,11 @@ public class NodeService extends Service {
         String sim = sp.getString("sim_number", "");
         if (sim.length() == 10) {
             o.put("sim_number", sim);  // only after the person picked it in Android's own window
+        }
+        Link lk = link;
+        if (lk != null) {
+            o.put("diag", new JSONObject().put("v4_ok", lk.ok4.get()).put("v4_slow", lk.slow4.get()).put("v6_ok", lk.ok6.get())
+                    .put("v6_slow", lk.slow6.get()).put("dns_ok", lk.dnsOk.get()).put("dns_backup", lk.dnsBackup.get()).put("dns_fail", lk.dnsBad.get()));
         }
         long[] used = meter(this);
         o.put("net", new JSONObject().put("day", getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getString("m_day", ""))
