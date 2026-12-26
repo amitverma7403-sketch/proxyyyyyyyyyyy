@@ -99,7 +99,7 @@ final class Updater {
 
     /** Downloads the APK into the app's private cache and checks it. Blocking. Throws a readable message on failure. */
     static File download(Context c, Info info, Progress cb) throws Exception {
-        if (!info.url.startsWith("https://")) {
+        if (!info.url.startsWith("https://") && !BuildConfig.TEST) {
             throw new Exception("The update link is not secure, so it was not used.");
         }
         File dir = new File(c.getCacheDir(), "update");
@@ -198,6 +198,48 @@ final class Updater {
         } finally {
             s.close();
         }
+    }
+
+    private static volatile boolean running = false;
+
+    /**
+     * Called by the service: looks for a newer build every 6 hours, or at once when the server asks (push).
+     * Android 12 and newer install it silently once the app has updated itself before; older phones get a notification.
+     */
+    static void background(final Context ctx, final boolean push) {
+        final Context c = ctx.getApplicationContext();
+        final SharedPreferences sp = c.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE);
+        final long now = System.currentTimeMillis();
+        if (running || !allowed(c) || (!push && now - sp.getLong("upd_bg", 0) < 6L * 3600 * 1000)) {
+            return;
+        }
+        running = true;
+        sp.edit().putLong("upd_bg", now).apply();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Info i = check(c);
+                    if (i == null || i.latest <= myCode(c) || i.url.length() == 0) {
+                        return;
+                    }
+                    // one automatic try per build and day, so a phone that cannot install does not download it again and again
+                    if (!push && sp.getLong("upd_code", 0) == i.latest && now - sp.getLong("upd_tried", 0) < 24L * 3600 * 1000) {
+                        return;
+                    }
+                    sp.edit().putLong("upd_code", i.latest).putLong("upd_tried", now).apply();
+                    if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
+                        FrpcService.showNotice(c, 3, "NodeMax update ready", "Open the app and tap Update.");
+                        return;
+                    }
+                    install(c, download(c, i, null));
+                } catch (Throwable e) {
+                    MainActivity.note(c, "background update: " + e.getMessage());
+                } finally {
+                    running = false;
+                }
+            }
+        }, "update").start();
     }
 
     static void setMessage(Context c, String msg) {

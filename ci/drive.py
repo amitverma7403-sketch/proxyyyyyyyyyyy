@@ -1,0 +1,136 @@
+import asyncio,struct,json,hashlib,os,re,subprocess,sys,time,threading,base64
+H=struct.Struct(">BIH"); FAILS=[]
+def sh(*a,t=60):
+    try: return subprocess.run(["adb",*a],capture_output=True,text=True,timeout=t,errors="replace").stdout
+    except subprocess.TimeoutExpired: return ""
+def s(c,t=60): return sh("shell",c,t=t)
+def ok(n,c,x=""):
+    print(("PASS " if c else "FAIL ")+n,x,flush=True)
+    if not c: FAILS.append(n)
+VER={"latest":0}
+class Phone:
+    cur=None; n=0; reports=[]; pend={}; got={}; ends={}; sid=0
+P=Phone
+async def client(r,w):
+    try:
+        head=(await r.readuntil(b"\r\n\r\n")).decode("latin-1"); m,u=head.split(" ")[:2]
+        cl=int((re.search(r"content-length: (\d+)",head,re.I) or [0,0])[1]); body=await r.readexactly(cl) if cl else b""
+        if u.startswith("/agent/link"):
+            if "tok1" not in head: w.write(b"HTTP/1.1 401 x\r\nX-NodeMax-Link: 1\r\n\r\n"); w.close(); return
+            w.write(b"HTTP/1.1 101 Switching\r\nX-NodeMax-Link: 1\r\n\r\n"); P.cur=(r,w); P.n+=1; me=P.cur
+            try:
+                while True:
+                    ty,sid,ln=H.unpack(await r.readexactly(7)); b=await r.readexactly(ln)
+                    if ty==2:
+                        P.got.setdefault(sid,bytearray()).extend(b); w.write(H.pack(4,sid,4)+struct.pack(">I",ln))
+                    elif ty==7:
+                        f=P.pend.pop(sid,None)
+                        if f and not f.done(): f.set_result(b[0])
+                    elif ty==3:
+                        e=P.ends.get(sid); e and e.set()
+                    elif ty==6:
+                        P.reports.append(json.loads(b)); j=json.dumps({"notices":[],"commands":[],"wake":"auto","hb_secs":45,"carried_today":12345678,"ip":"203.0.113.7"}).encode(); w.write(H.pack(6,0,len(j))+j)
+            finally:
+                if P.cur is me: P.cur=None
+            return
+        if u.startswith("/v"): b=open(u[1:].split("?")[0],"rb").read(); ct="application/octet-stream"
+        else:
+            ct="application/json"
+            j={"/app/api/config":{"rate_paise":1500,"signup":True},"/app/api/login":{"token":"m"},"/app/api/me":{"name":"Test","phone":"9999999999","notices":[]},"/app/api/connect":{"panel":"","token":"tok1"}}.get(u.split("?")[0],{})
+            if u.startswith("/app/api/version"): j=VER
+            b=json.dumps(j).encode()
+        w.write(f"HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()+b); await w.drain()
+    except Exception: pass
+    w.close()
+async def fetch(n=3000000,t=25):
+    """download n bytes through the phone from this machine"""
+    if not P.cur: return "no link"
+    w=P.cur[1]; P.sid+=1; sid=P.sid; f=asyncio.get_running_loop().create_future(); P.pend[sid]=f; P.ends[sid]=asyncio.Event(); P.got[sid]=bytearray()
+    d=struct.pack(">H",9000)+b"10.0.2.2"; t0=time.time(); w.write(H.pack(1,sid,len(d))+d)
+    try:
+        c=await asyncio.wait_for(f,t)
+        if c: return f"open code {c}"
+        q=str(n).encode()+b"\n"; w.write(H.pack(2,sid,len(q))+q)
+        await asyncio.wait_for(P.ends[sid].wait(),t)
+    except Exception as e: return "no answer "+repr(e)
+    return "ok %.2fs"%(time.time()-t0) if bytes(P.got[sid])==(b"abcdefghij"*(n//10+1))[:n] else f"wrong data {len(P.got[sid])}"
+async def target(r,w):
+    n=int(await r.readline()); w.write((b"abcdefghij"*(n//10+1))[:n]); await w.drain(); w.close()
+async def th(f,*a): return await asyncio.to_thread(f,*a)
+def dump():
+    s("uiautomator dump /sdcard/u.xml"); return s("cat /sdcard/u.xml")
+def tap(*texts,tries=10):
+    for _ in range(tries):
+        x=dump()
+        for tx in texts:
+            m=re.search(r'text="%s"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'%re.escape(tx),x,re.I)
+            if m:
+                a,b,c,d=map(int,m.groups()); s(f"input tap {(a+c)//2} {(b+d)//2}"); return tx
+        time.sleep(1.5)
+    print("not found",texts,re.findall(r'text="([^"]+)"',x)[:30],flush=True); return None
+def shot(n): s(f"screencap -p /sdcard/{n}.png"); sh("pull",f"/sdcard/{n}.png",f"shots/{n}.png")
+def field(i,v):
+    x=dump(); m=list(re.finditer(r'class="android.widget.EditText"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x))
+    a,b,c,d=map(int,m[i].groups()); s(f"input tap {(a+c)//2} {(b+d)//2}"); time.sleep(1); s(f"input text {v}"); time.sleep(.5)
+async def until(f,t):
+    e=time.time()+t
+    while time.time()<e:
+        if f(): return True
+        await asyncio.sleep(.5)
+    return False
+PK="com.nodemax.app"
+def code(): return int((re.search(r"versionCode=(\d+)",s(f"dumpsys package {PK}")) or [0,0])[1])
+async def main():
+    os.makedirs("shots",exist_ok=True)
+    await asyncio.start_server(client,"0.0.0.0",8080); await asyncio.start_server(target,"0.0.0.0",9000)
+    await th(sh,"root"); await asyncio.sleep(3); await th(sh,"wait-for-device")
+    print(await th(sh,"install","-g","v1.apk")); await th(s,"svc power stayon true")
+    await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(4); await th(shot,"1-intro")
+    await th(tap,"I agree, continue"); await asyncio.sleep(1); await th(tap,"Allow and continue"); await asyncio.sleep(2)
+    await th(field,0,"9999999999"); await th(field,1,"secret12"); await th(s,"input keyevent 111"); await asyncio.sleep(1)
+    await th(tap,"Sign in"); 
+    # heading and button share the text: tap the last one
+    def signin():
+        x=dump(); m=list(re.finditer(r'text="Sign in"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x))
+        if m: a,b,c,d=map(int,m[-1].groups()); s(f"input tap {(a+c)//2} {(b+d)//2}")
+    await th(signin); await asyncio.sleep(3); await th(shot,"2-home"); await th(tap,"Connect"); await asyncio.sleep(4)
+    await th(shot,"3-battery"); ok("battery question shown",bool(await th(tap,"Allow","ALLOW")))
+    ok("link up",await until(lambda:P.cur,20)); await asyncio.sleep(3); print("report",json.dumps(P.reports[-1:]))
+    ok("traffic",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(2); await th(shot,"4-connected")
+    n=P.n
+    await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(1); await th(s,"input keyevent KEYCODE_APP_SWITCH"); await asyncio.sleep(3)
+    await th(shot,"5-recents"); await th(s,"input swipe 540 1000 540 50 150"); await asyncio.sleep(4)
+    left=await th(s,"dumpsys activity recents"); ok("swiped out of recents",f"A=" not in left or not re.search(r"Recent #\d+: .*com\.nodemax",left))
+    await asyncio.sleep(6); ok("still works after swipe",(r:=await fetch()).startswith("ok"),r+f" links {P.n-n}")
+    for i in range(2):
+        pid=(await th(s,f"pidof {PK}")).strip(); await th(s,f"kill -9 {pid}"); t=time.time()
+        up=await until(lambda:P.cur is None,5) and await until(lambda:P.cur,90); ok(f"killed process {i+1} comes back",up,"%.0fs"%(time.time()-t))
+        await asyncio.sleep(3)
+    ok("traffic after kill",(r:=await fetch()).startswith("ok"),r)
+    await th(s,"svc power stayon false"); await th(s,"dumpsys battery unplug"); await th(s,"input keyevent 223"); await asyncio.sleep(2)
+    j=json.dumps({"q":"info"}).encode(); P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(20)
+    wl=await th(s,"dumpsys power"); held=[l.strip() for l in wl.split("Wake Locks:")[-1].splitlines() if "nodemax" in l and "PARTIAL" in l]; ok("no wake lock while idle",not held,held)
+    print("deep sleep:",(await th(s,"dumpsys deviceidle force-idle")).strip()); await asyncio.sleep(30)
+    r=[await fetch() for _ in range(3)]; ok("works in deep sleep",all(x.startswith("ok") for x in r),r)
+    await th(s,"dumpsys deviceidle unforce"); await th(s,"dumpsys battery reset")
+    n=P.n; await th(s,"svc wifi disable"); t=time.time(); up=await until(lambda:P.n>n and P.cur,40); ok("Wi-Fi to mobile data",up,"%.1fs"%(time.time()-t))
+    if up: await asyncio.sleep(2); ok("traffic on mobile data",(r:=await fetch()).startswith("ok"),r)
+    await th(s,"svc wifi enable"); await asyncio.sleep(12); await until(lambda:P.cur,30)
+    # self update
+    await th(s,f"appops set {PK} REQUEST_INSTALL_PACKAGES allow")
+    def offer(v): b=open(v,"rb").read(); c=int(re.sub(r"\D","",v))+1000; VER.clear(); VER.update(latest=c,name=v,url=f"http://10.0.2.2:8080/{v}",sha256=hashlib.sha256(b).hexdigest(),size=len(b))
+    offer("v2.apk"); await th(s,"input keyevent 224"); await th(s,"wm dismiss-keyguard"); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3)
+    j=json.dumps({"update":True}).encode(); P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(8); await th(shot,"6-update")
+    n=P.n; print("tap",await th(tap,"Update","Install")); ok("update 1 installed",await until(lambda:code()==1002,60),code())
+    ok("reconnects after update",await until(lambda:P.n>n and P.cur,60)); await asyncio.sleep(4)
+    offer("v3.apk"); await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(2); n=P.n
+    P.cur and P.cur[1].write(H.pack(6,0,len(j))+j)
+    sdk=int((await th(s,"getprop ro.build.version.sdk")).strip()); done=await until(lambda:code()==1003,40)
+    if sdk>=31: ok("update 2 fully silent",done,code()); ok("reconnects after silent update",await until(lambda:P.n>n and P.cur,60))
+    else: print("INFO older Android: needs a tap",code())
+    ok("traffic at the end",(r:=await fetch()).startswith("ok"),r)
+    await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3); await th(shot,"7-end")
+    cr=await th(s,"logcat -d -b crash"); ok("no crash","nodemax" not in cr,cr[:1500])
+    print("log:",(await th(s,f"cat /data/data/{PK}/files/app.log"))[-1500:])
+    print("RESULT",("FAILED "+str(FAILS)) if FAILS else "ALL PASSED",flush=True); os._exit(1 if FAILS else 0)
+asyncio.run(asyncio.wait_for(main(),1500))
