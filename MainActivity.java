@@ -48,10 +48,12 @@ import java.util.Locale;
  * The whole app is three screens:
  * 1. what NodeMax does and what it uses (the person must agree before anything else),
  * 2. sign in or create an account with a mobile number and a password,
- * 3. home: Connect or Disconnect, data shared, earnings, payout request, messages and account.
+ * 3. home: Connect or Disconnect, today's data, messages and account.
+ * The earning parts (balance, payout) are still here but hidden while App.COMMERCIAL is false.
  */
 public class MainActivity extends Activity {
     static final String PREFS = "node";
+    static volatile boolean visible = false;  // true while the person is looking at the app
 
     // ---------------------------------------------------- crash log + diagnostics
     private static boolean crashInstalled = false;
@@ -186,6 +188,8 @@ public class MainActivity extends Activity {
     // home screen views, filled by refresh()
     private TextView statusView, detailView, balanceView, todayView, totalView, rateView, payoutHint, warnText, acctView;
     private View statusDot, warnCard;
+    private TextView carriedRow, usedRow, connsRow;
+    private View autoCard, noticeCard;
     private Button connectButton, payoutButton;
     private LinearLayout noticeBox;
     private LinearLayout updateCard;
@@ -199,11 +203,11 @@ public class MainActivity extends Activity {
         public void run() {
             if ("home".equals(screen)) {
                 refresh();
-                if (System.currentTimeMillis() - lastMe > 15000L) {
+                if (System.currentTimeMillis() - lastMe > (App.COMMERCIAL ? 15000L : 60000L)) {
                     loadMe();
                 }
             }
-            ui.postDelayed(this, 2000);
+            ui.postDelayed(this, 1500);
         }
     };
 
@@ -475,6 +479,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        visible = true;
+        if (enabled() && !FrpcService.running) {
+            KeepAlive.start(this);  // the phone stopped it: opening the app is enough to bring it back
+        }
         ui.removeCallbacks(tick);
         ui.post(tick);
         String um = sp.getString("update_msg", "");
@@ -489,6 +497,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        visible = false;
         ui.removeCallbacks(tick);
         super.onPause();
     }
@@ -518,12 +527,14 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------- 1. what this app does
     private void showIntro() {
         screen = "intro";
-        header("Earn from your unused internet", "Read this first. It says exactly what the app does.");
+        header(App.COMMERCIAL ? "Earn from your unused internet" : "This phone becomes a node", "Read this first. It says exactly what the app does.");
         LinearLayout c = card();
         String rate = "₹" + (ratePaise / 100);
         String[] points = {
-                "When you tap Connect, NodeMax sends other customers' internet traffic through this phone. It leaves from your IP address.",
-                "This uses your mobile data or Wi-Fi. You earn " + rate + " for every GB your phone carries.",
+                App.COMMERCIAL ? "When you tap Connect, NodeMax sends other customers' internet traffic through this phone. It leaves from your IP address."
+                        : "When you tap Connect, internet traffic from your NodeMax server goes out through this phone and leaves from its IP address.",
+                App.COMMERCIAL ? "This uses your mobile data or Wi-Fi. You earn " + rate + " for every GB your phone carries."
+                        : "This uses the phone's mobile data or Wi-Fi. Each byte crosses the phone twice (in and out), so data use is about double the traffic carried.",
                 "You are in control. Tap Disconnect at any time and nothing runs.",
                 "Banking, payment and adult sites are blocked on the network.",
                 "To run the service the app sends NodeMax your phone model, Android version, battery level, network type, carrier and IP address.",
@@ -560,7 +571,7 @@ public class MainActivity extends Activity {
         header("Allow what the app needs", "Android asks you next. Each item is used only to run the service.");
         LinearLayout c = card();
         String[] points = {
-                "Notifications: the \"sharing is on\" notice while the app runs, plus your earnings and service messages.",
+                "Notifications: the \"sharing is on\" notice while the app runs, plus service messages.",
                 "Approximate location (optional): read once an hour while sharing is on and rounded to about 1 km, so NodeMax knows which city and state your connection exits from. Never tracked continuously.",
                 "Internet and running in the background: needed to carry traffic, and only after you tap Connect. Tap Disconnect and nothing runs."};
         for (String p : points) {
@@ -682,7 +693,12 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------- 3. home
     private void showHome() {
         screen = "home";
-        header("Share and earn", null);
+        if (App.COMMERCIAL) {
+            header("Share and earn", null);
+        } else {
+            page.removeAllViews();
+            page.addView(text("NodeMax", 22, TEXT, true));
+        }
         buildUpdateCard();
 
         // connect
@@ -720,15 +736,25 @@ public class MainActivity extends Activity {
         warnText = text("", 14, WARN, false);
         w.addView(warnText);
         Button fix = button("Open battery settings", 1);
+        fix.setText("Allow running in the background");
         fix.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                openBatterySettings();
+                askBatteryFree();
             }
         });
         w.addView(fix);
         warnCard = w;
         page.addView(w);
+        buildAutoStartCard();
+
+        // today
+        LinearLayout td = card();
+        td.addView(text("Today", 16, TEXT, true));
+        carriedRow = row(td, "Traffic carried", true);
+        usedRow = row(td, "Data this phone used", true);
+        connsRow = row(td, "Connections open now", false);
+        page.addView(td);
 
         // earnings
         LinearLayout e = card();
@@ -763,7 +789,9 @@ public class MainActivity extends Activity {
             }
         });
         e.addView(payoutButton);
-        page.addView(e);
+        if (App.COMMERCIAL) {
+            page.addView(e);
+        }
 
         // messages
         LinearLayout n = card();
@@ -771,6 +799,7 @@ public class MainActivity extends Activity {
         noticeBox = new LinearLayout(this);
         noticeBox.setOrientation(LinearLayout.VERTICAL);
         n.addView(noticeBox);
+        noticeCard = n;
         page.addView(n);
 
         // account
@@ -792,6 +821,19 @@ public class MainActivity extends Activity {
             });
             a.addView(upb);
         }
+        final LinearLayout more = new LinearLayout(this);
+        more.setOrientation(LinearLayout.VERTICAL);
+        more.setVisibility(View.GONE);
+        final Button moreB = button("More", 1);
+        moreB.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                more.setVisibility(View.VISIBLE);
+                moreB.setVisibility(View.GONE);
+            }
+        });
+        a.addView(moreB);
+        a.addView(more);
         Button pol = button("Privacy policy", 1);
         pol.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -799,7 +841,7 @@ public class MainActivity extends Activity {
                 openUrl(App.SERVER + "/privacy");
             }
         });
-        a.addView(pol);
+        more.addView(pol);
         Button diag = button("Copy details for support", 1);
         diag.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -811,7 +853,7 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        a.addView(diag);
+        more.addView(diag);
         Button out = button("Sign out", 1);
         out.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -828,7 +870,7 @@ public class MainActivity extends Activity {
                 signOutLocal();
             }
         });
-        a.addView(out);
+        more.addView(out);
         Button del = button("Delete my account", 2);
         del.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -836,13 +878,110 @@ public class MainActivity extends Activity {
                 deleteDialog();
             }
         });
-        a.addView(del);
+        more.addView(del);
         page.addView(a);
 
         me = null;
         refresh();
         loadMe();
         checkUpdate(false);
+    }
+
+    /** One line of a list: name on the left, value on the right. */
+    private TextView row(LinearLayout into, String name, boolean line) {
+        LinearLayout l = new LinearLayout(this);
+        l.setPadding(0, dp(12), 0, dp(12));
+        TextView a = text(name, 15, MUTE, false);
+        a.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView b = text("-", 15, TEXT, true);
+        l.addView(a);
+        l.addView(b);
+        into.addView(l);
+        if (line) {
+            View v = new View(this);
+            v.setBackgroundColor(LINE);
+            into.addView(v, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        }
+        return b;
+    }
+
+    // ------------------------------------------------------- keep running in the background
+    /** Android's own yes/no question. It is the setting that matters most for staying connected. */
+    private void askBatteryFree() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName())));
+        } catch (Throwable e) {
+            openBatterySettings();
+        }
+    }
+
+    /** Settings pages of phone makers that need a second permission before an app may restart itself. */
+    private static final String[][] AUTOSTART = {
+            {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+            {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+            {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+            {"com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"},
+            {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+            {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"},
+            {"com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"},
+            {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+            {"com.transsion.phonemanager", "com.itel.autobootmanager.activity.AutoBootMgrActivity"}};
+
+    private boolean picky() {
+        String m = (Build.MANUFACTURER + " " + Build.BRAND).toLowerCase(Locale.US);
+        for (String x : new String[]{"xiaomi", "redmi", "poco", "oppo", "realme", "vivo", "iqoo", "oneplus", "huawei", "honor", "tecno", "infinix", "itel", "samsung"}) {
+            if (m.contains(x)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void buildAutoStartCard() {
+        final boolean samsung = Build.MANUFACTURER.toLowerCase(Locale.US).contains("samsung");
+        LinearLayout c = card();
+        c.addView(text("One more setting on this phone", 16, TEXT, true));
+        TextView t = text(samsung
+                ? "Samsung puts unused apps to sleep. In App info, open Battery and choose Unrestricted."
+                : "Your phone needs Autostart switched on for NodeMax. Without it, the app cannot come back after you swipe it away.", 14, MUTE, false);
+        t.setPadding(0, dp(6), 0, 0);
+        c.addView(t);
+        Button open = button(samsung ? "Open App info" : "Open Autostart settings", 1);
+        open.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAutoStart(samsung);
+            }
+        });
+        c.addView(open);
+        Button done = button("I have done this", 1);
+        done.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                sp.edit().putBoolean("autostart_done", true).apply();
+                autoCard.setVisibility(View.GONE);
+            }
+        });
+        c.addView(done);
+        autoCard = c;
+        page.addView(c);
+    }
+
+    private void openAutoStart(boolean samsung) {
+        if (!samsung) {
+            for (String[] a : AUTOSTART) {
+                try {
+                    startActivity(new Intent().setClassName(a[0], a[1]));
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+        } catch (Throwable e) {
+            toast("Open your phone's settings, find NodeMax and allow autostart.");
+        }
     }
 
     // ------------------------------------------------------- updates inside the app
@@ -919,7 +1058,7 @@ public class MainActivity extends Activity {
         String mb = i.size > 0 ? " About " + Math.max(1, Math.round(i.size / 1048576f)) + " MB." : "";
         updateText.setText("A newer version of NodeMax is ready (" + i.name + ")." + mb
                 + (i.note.length() > 0 ? "\n" + i.note : "")
-                + "\nAfter the download, Android asks you to tap Install. Your account and earnings stay as they are.");
+                + "\nAfter the download, Android asks you to tap Install. You stay signed in.");
         updateCard.setVisibility(View.VISIBLE);
     }
 
@@ -991,9 +1130,15 @@ public class MainActivity extends Activity {
         boolean live = on && "Connected".equals(st);
         statusView.setText(!on ? "Not connected" : live ? "Connected" : st.startsWith("Stopped") ? "Connecting..." : st);
         statusDot.setBackground(shape(live ? GOOD : on ? WARN : MUTE, 0, 5));
-        detailView.setText(!on ? "Tap Connect to start sharing and earning."
-                : live ? "Sharing through " + FrpcService.networkType + ", IP " + FrpcService.publicIp + ". Keep this on to earn."
+        String via = "wifi".equals(FrpcService.networkType) ? "Wi-Fi" : "mobile".equals(FrpcService.networkType) ? "mobile data" : "this network";
+        detailView.setText(!on ? "Tap Connect to use this phone as a node."
+                : live ? "On " + via + ", IP " + FrpcService.publicIp
                 : "Trying to reach NodeMax...");
+        Link lk = FrpcService.link;
+        carriedRow.setText(on ? data(FrpcService.carriedToday + (lk == null ? 0 : Math.max(0, lk.carried.get() - FrpcService.carriedAt))) : "-");
+        long[] used = FrpcService.meter(this);
+        usedRow.setText(data(used[0] + used[1]));
+        connsRow.setText(lk == null ? "-" : String.valueOf(lk.active.get()));
         if (!busy) {
             connectButton.setText(on ? "Disconnect" : "Connect");
             styleButton(connectButton, on ? 1 : 0);
@@ -1005,8 +1150,9 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         warnCard.setVisibility(on && !batteryFree ? View.VISIBLE : View.GONE);
-        warnText.setText("Your phone may stop NodeMax when the screen is locked, and you stop earning. "
-                + "Open battery settings, find NodeMax and choose \"Don't optimise\" or \"No restrictions\".");
+        warnText.setText("Android may stop NodeMax in the background. Allow it once, so it stays connected and restarts by itself.");
+        autoCard.setVisibility(on && batteryFree && picky() && !sp.getBoolean("autostart_done", false) ? View.VISIBLE : View.GONE);
+        noticeCard.setVisibility(App.COMMERCIAL || (me != null && me.optJSONArray("notices") != null && me.optJSONArray("notices").length() > 0) ? View.VISIBLE : View.GONE);
         if (me == null) {
             return;
         }
@@ -1028,7 +1174,7 @@ public class MainActivity extends Activity {
         payoutButton.setAlpha(can ? 1f : 0.45f);
         String nm = me.optString("name", "");
         acctView.setText((nm.length() > 0 && !"null".equals(nm) ? nm + ", " : "") + "+91 " + me.optString("phone")
-                + "\nPaid so far: " + rupees(me.optLong("paid_paise")) + "\nApp version " + appVersion(this));
+                + (App.COMMERCIAL ? "\nPaid so far: " + rupees(me.optLong("paid_paise")) : ""));
         noticeBox.removeAllViews();
         JSONArray ns = me.optJSONArray("notices");
         if (ns == null || ns.length() == 0) {
@@ -1135,6 +1281,10 @@ public class MainActivity extends Activity {
                     sp.edit().putBoolean("enabled", false).apply();
                     toast("Android did not let the app start sharing. Try again.");
                 }
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (enabled() && pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    askBatteryFree();
+                }
                 refresh();
             }
 
@@ -1153,6 +1303,7 @@ public class MainActivity extends Activity {
 
     private void stopTunnel() {
         sp.edit().putBoolean("enabled", false).apply();
+        KeepAlive.off(this);
         try {
             stopService(new Intent(this, FrpcService.class));
         } catch (Throwable ignored) {
@@ -1223,7 +1374,7 @@ public class MainActivity extends Activity {
     private void deleteDialog() {
         LinearLayout box = dialogBox();
         box.addView(text("Your account, this phone's connection and your history are removed for good. "
-                + "Any balance you have not been paid is lost, so ask for your payout first.", 14, MUTE, false));
+                + (App.COMMERCIAL ? "Any balance you have not been paid is lost, so ask for your payout first." : ""), 14, MUTE, false));
         final EditText pw = field("Your password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(pw);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Delete my account").setView(box)
@@ -1259,7 +1410,9 @@ public class MainActivity extends Activity {
         b.append("Sharing switched on: ").append(enabled()).append("\n");
         b.append("Status: ").append(FrpcService.status).append("\n");
         b.append("Network: ").append(FrpcService.networkType).append(", IP ").append(FrpcService.publicIp).append("\n");
-        b.append("Internet check: ").append(FrpcService.selfTest).append("\n");
+        Link l = FrpcService.link;
+        b.append("Link: ").append(l != null && l.up ? "direct, " + l.active.get() + " open, " + l.opened.get() + " done, last heard "
+                + (System.currentTimeMillis() - l.lastRx) / 1000 + " s ago" : FrpcService.viaFrp ? "older tunnel" : "down").append("\n");
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             b.append("Battery optimisation off: ").append(pm.isIgnoringBatteryOptimizations(getPackageName())).append("\n");

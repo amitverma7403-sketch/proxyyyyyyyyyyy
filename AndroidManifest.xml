@@ -18,6 +18,10 @@
     <!-- approximate location only (about 1 km), read once an hour while sharing is on; the person can say no -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- asks Android not to stop the app in the background (the person answers a system question) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Android 12+: later updates of this app by itself need no tap -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- lets the direct-download copy install its own updates (the person still taps Install) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
@@ -47,6 +51,7 @@
         <service
             android:name=".FrpcService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync|specialUse|location">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
@@ -64,6 +69,15 @@
         <receiver
             android:name=".UpdateReceiver"
             android:exported="false" />
+
+        <!-- bring sharing back when the phone kills the app -->
+        <receiver
+            android:name=".KeepAlive$Alarm"
+            android:exported="false" />
+        <service
+            android:name=".KeepAlive$Job"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <receiver
             android:name=".BootReceiver"

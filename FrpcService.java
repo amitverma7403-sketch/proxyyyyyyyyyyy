@@ -13,8 +13,9 @@ import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.location.LocationManager;
 import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.NetworkCapabilities;
-import android.net.Uri;
+import android.net.TrafficStats;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -36,23 +37,23 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 
 /**
- * Runs while the person has tapped Connect. It keeps this phone linked to the NodeMax network:
- * - a heartbeat every few seconds (battery, network type, carrier, public IP)
- * - keeps the bundled tunnel program (frpc) running with this phone's settings
- * - shows notifications the server sends and confirms each one
- * - checks the phone's own internet; after 3 failed checks in 2 minutes it tells the person
- * The service stops as soon as the person taps Disconnect.
+ * Runs while the person has tapped Connect. It keeps this phone linked to the NodeMax server through Link: one quiet
+ * connection that the server uses for traffic, status questions and messages. Nothing in here wakes the phone on a
+ * timer except a safety check every 15 minutes (KeepAlive).
+ * If the server is older and has no direct link, it falls back to the bundled frpc tunnel program with a check-in.
  */
 public class FrpcService extends Service {
     static volatile String status = "Stopped";
     static volatile String publicIp = "-";
     static volatile String networkType = "-";
     static volatile String lastLog = "";
-    static volatile String selfTest = "";         // shown in the app, e.g. "5/5 OK, 310 ms"
-    static volatile String selfTestJson = null;   // sent with the next heartbeat
-    static volatile int hbSecs = 20;              // heartbeat interval, set by the server
-    static volatile int selfSecs = 300;           // how often the phone tests its own internet
-    static volatile String wakeMode = "always";   // always | charging | never
+    static final String CHECK = "check";          // nudge from KeepAlive
+    static volatile Link link = null;             // the direct link while it is running
+    static volatile boolean viaFrp = false;       // true while the older tunnel is in use
+    static volatile long carriedToday = 0;        // traffic carried today, counted by the server
+    static volatile long carriedAt = 0;           // Link.carried when the server last said so
+    static volatile int hbSecs = 45;              // check-in interval of the older tunnel, set by the server
+    static volatile String wakeMode = "auto";     // auto: awake only while traffic moves (or on the charger) | always | never
     static volatile boolean chargingNow = false;
     static volatile boolean netOk = true;         // last known real internet state
     static volatile boolean running = false;
@@ -62,10 +63,12 @@ public class FrpcService extends Service {
     private static final String CHANNEL = "node";
     private volatile boolean stopped = false;
     private Thread worker;
-    private Thread watchdog;
-    private Thread tester;
+    private final Object kickLock = new Object();
+    private boolean kicked = false;
+    private ConnectivityManager.NetworkCallback netCb;
+    private Network net;                          // the network the link was opened on
+    private volatile long wokeAt = 0;
     private boolean alerted = false;
-    private int strikes = 0;
     private Process frpc;
     private String cfgHash = "";
     private PowerManager.WakeLock wake;
@@ -98,6 +101,15 @@ public class FrpcService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
+        KeepAlive.on(this);
+        if (intent != null && CHECK.equals(intent.getAction())) {
+            Link l = link;
+            if (l != null && l.up && System.currentTimeMillis() - l.lastRx > 11 * 60000L) {
+                MainActivity.note(this, "link silent for too long, reconnecting");
+                l.stop();  // the server speaks at least every 5 minutes, so this link is dead
+            }
+            kick();
+        }
         if (worker == null || !worker.isAlive()) {
             stopped = false;
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -113,10 +125,10 @@ public class FrpcService extends Service {
                 }
             } catch (Throwable ignored) {
             }
-            hbSecs = sp.getInt("hb_secs", 20);
-            selfSecs = sp.getInt("selftest_secs", 300);
-            wakeMode = sp.getString("wake", "always");
+            hbSecs = sp.getInt("hb_secs", 45);
+            wakeMode = sp.getString("wake", "auto");
             applyWake();
+            watchNetwork();
             worker = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -124,24 +136,6 @@ public class FrpcService extends Service {
                 }
             }, "node-loop");
             worker.start();
-        }
-        if (watchdog == null || !watchdog.isAlive()) {
-            watchdog = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    netWatchLoop();
-                }
-            }, "node-netwatch");
-            watchdog.start();
-        }
-        if (tester == null || !tester.isAlive()) {
-            tester = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    selfTestLoop();
-                }
-            }, "node-selftest");
-            tester.start();
         }
         return START_STICKY;
     }
@@ -153,11 +147,19 @@ public class FrpcService extends Service {
         if (worker != null) {
             worker.interrupt();
         }
-        if (watchdog != null) {
-            watchdog.interrupt();
+        Link l = link;
+        if (l != null) {
+            l.stop();
         }
-        if (tester != null) {
-            tester.interrupt();
+        if (netCb != null) {
+            try {
+                ((ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCb);
+            } catch (Throwable ignored) {
+            }
+            netCb = null;
+        }
+        if (KeepAlive.wanted(this)) {
+            KeepAlive.alarm(this, 2000);  // Android is taking the service down, not the person: come back
         }
         stopFrpc();
         try {
@@ -175,18 +177,29 @@ public class FrpcService extends Service {
         super.onDestroy();
     }
 
-    /**
-     * Keeps the CPU and Wi-Fi awake with the screen off. Without this Android puts a locked, unplugged phone to
-     * sleep after a while and the connection drops, so it is held the whole time unless the server says "never".
-     */
+    /** Swiped away from recents. The service normally keeps running; on phones that kill it anyway this brings it back. */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (KeepAlive.wanted(this)) {
+            KeepAlive.alarm(this, 2000);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    /** True when the phone should stay fully awake: the server asked for it, or it is on the charger anyway. */
+    private boolean holdAwake() {
+        return "always".equals(wakeMode) || ("auto".equals(wakeMode) && chargingNow);
+    }
+
     private synchronized void applyWake() {
-        boolean want = !"never".equals(wakeMode);
+        boolean want = holdAwake();
         try {
             if (wake != null) {
-                if (want && !wake.isHeld()) {
+                if (want) {
                     wake.acquire();
-                } else if (!want && wake.isHeld()) {
+                } else if (wake.isHeld()) {
                     wake.release();
+                    wokeAt = 0;
                 }
             }
             if (wifiLock != null) {
@@ -200,68 +213,327 @@ public class FrpcService extends Service {
         }
     }
 
+    /** Traffic is moving: stay awake for a few more seconds. In between, the phone sleeps and incoming data wakes it. */
+    private void stayAwake(long ms) {
+        long now = System.currentTimeMillis();
+        if (now - wokeAt < 3000 && ms < 20000 || "never".equals(wakeMode)) {
+            return;
+        }
+        wokeAt = now;
+        synchronized (this) {
+            try {
+                if (wake != null && !holdAwake()) {
+                    wake.acquire(ms);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ network changes
+    /** Android tells us when the phone moves between Wi-Fi and mobile data, so nothing has to poll for it. */
+    private void watchNetwork() {
+        if (netCb != null) {
+            return;
+        }
+        netCb = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network n) {
+                meter(FrpcService.this);
+                boolean moved = net != null && !net.equals(n);
+                net = n;
+                if (moved) {
+                    dropLink();  // the old connection belongs to the old network
+                }
+                kick();
+            }
+
+            @Override
+            public void onLost(Network n) {
+                if (n.equals(net)) {
+                    meter(FrpcService.this);
+                    net = null;
+                    netOk = false;
+                    dropLink();
+                }
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network n, NetworkCapabilities c) {
+                netOk = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                networkType = c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
+                        : c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobile" : "unknown";
+            }
+        };
+        try {
+            ((ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE)).registerDefaultNetworkCallback(netCb);
+        } catch (Throwable e) {
+            MainActivity.note(this, "network watch: " + e);
+            netCb = null;
+        }
+    }
+
+    private void dropLink() {
+        final Link l = link;
+        if (l != null) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    l.stop();
+                }
+            }).start();
+        }
+    }
+
+    private void kick() {
+        synchronized (kickLock) {
+            kicked = true;
+            kickLock.notifyAll();
+        }
+    }
+
+    /** Waits, but returns at once (true) when something changed that makes a new try worthwhile. */
+    private boolean pause(long ms) {
+        long end = System.currentTimeMillis() + ms;
+        synchronized (kickLock) {
+            while (!kicked && !stopped) {
+                long left = end - System.currentTimeMillis();
+                if (left <= 0) {
+                    break;
+                }
+                try {
+                    kickLock.wait(left);
+                } catch (InterruptedException e) {
+                    return true;
+                }
+            }
+            boolean k = kicked;
+            kicked = false;
+            return k;
+        }
+    }
+
+    // ------------------------------------------------------------ how much data this phone really used
+    /** Android's own counter for this app (it includes all overhead), added up per day and per network type. */
+    static synchronized long[] meter(Context c) {
+        SharedPreferences sp = c.getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        String day = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date());
+        int uid = android.os.Process.myUid();
+        long rx = TrafficStats.getUidRxBytes(uid), tx = TrafficStats.getUidTxBytes(uid);
+        boolean same = day.equals(sp.getString("m_day", ""));
+        long mobile = same ? sp.getLong("m_mobile", 0) : 0, wifi = same ? sp.getLong("m_wifi", 0) : 0;
+        if (rx >= 0 && tx >= 0) {
+            long now = rx + tx, last = sp.getLong("m_last", -1);
+            long add = last < 0 ? 0 : now >= last ? now - last : now;  // smaller = the phone was restarted, counter began at 0
+            if ("wifi".equals(networkType)) {
+                wifi += add;
+            } else {
+                mobile += add;
+            }
+            sp.edit().putString("m_day", day).putLong("m_mobile", mobile).putLong("m_wifi", wifi).putLong("m_last", now).apply();
+        }
+        return new long[]{mobile, wifi};
+    }
+
     // ------------------------------------------------------------ main loop
+    private final Link.Host host = new Link.Host() {
+        @Override
+        public void busy() {
+            stayAwake(10000);
+        }
+
+        @Override
+        public String report() {
+            try {
+                return info(getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE), false).toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @Override
+        public void message(Link l, String json) {
+            fromServer(l, json);
+        }
+
+        @Override
+        public void log(String s) {
+            lastLog = s;
+        }
+    };
+
     private void loop() {
         SharedPreferences sp = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         String panel = sp.getString("panel", "");
         String token = sp.getString("token", "");
         status = "Connecting...";
+        int wait = 1, refused = 0, failed = 0;
+        long frpUntil = 0;
         while (!stopped) {
             try {
-                JSONObject hb = new JSONObject(http("POST", panel + "/agent/heartbeat", token, info(sp).toString()));
-                String hash = hb.getString("cfg_hash");
-                if (!hash.equals(cfgHash) || !frpcAlive()) {
-                    startFrpc(panel, token);
-                    cfgHash = hash;
+                if (!hasNetwork()) {
+                    netOk = false;
+                    say("No internet");
+                    pause(10 * 60000L);
+                    wait = 1;
+                    continue;
                 }
-                MainActivity.markCrashSent(this);  // the server has the crash report now
-                hbSecs = Math.max(10, Math.min(120, hb.optInt("hb_secs", hbSecs)));
-                selfSecs = Math.max(60, Math.min(3600, hb.optInt("selftest_secs", selfSecs)));
-                wakeMode = hb.optString("wake", wakeMode);
-                sp.edit().putInt("hb_secs", hbSecs).putInt("selftest_secs", selfSecs).putString("wake", wakeMode).apply();
-                applyWake();
-                JSONArray cmds = hb.optJSONArray("commands");
-                for (int i = 0; cmds != null && i < cmds.length(); i++) {
-                    // this app has no remote controls: say so, so the server does not keep asking
-                    sendAck(panel, token, cmds.getJSONObject(i).getInt("id"), false, "not supported by this app");
-                }
-                JSONArray notices = hb.optJSONArray("notices");
-                if (notices != null && notices.length() > 0) {
-                    JSONArray ids = new JSONArray();
-                    for (int i = 0; i < notices.length(); i++) {
-                        JSONObject n = notices.getJSONObject(i);
-                        showNotice(this, 1000 + n.getInt("id"), n.optString("title", "NodeMax"), n.optString("body", ""));
-                        ids.put(n.getInt("id"));
+                if (System.currentTimeMillis() < frpUntil) {
+                    if (!frpRound(sp, panel, token)) {
+                        return;
                     }
-                    try {
-                        http("POST", panel + "/agent/notice_ack", token, new JSONObject().put("ids", ids).toString());
-                    } catch (Exception e) {
-                        MainActivity.note(this, "notice ack: " + e);
-                    }
+                    pause(hbSecs * 1000L);
+                    continue;
                 }
-                status = frpcAlive() ? "Connected" : "Tunnel program not running";
-                updateNotification(frpcAlive() ? "Connected. You are earning while this is on." : status);
-            } catch (Exception e) {
-                String m = String.valueOf(e.getMessage());
-                if (m.contains("HTTP 401")) {  // the phone was removed on the server: stop cleanly, the app asks to connect again
-                    status = "Disconnected by the server. Open the app and tap Connect.";
-                    sp.edit().putBoolean("enabled", false).apply();
-                    updateNotification(status);
-                    stopSelf();
+                stayAwake(30000);
+                pause(0);  // forget old nudges, this try answers them
+                Link l = new Link(panel, token, BuildConfig.TEST, host);
+                link = l;
+                long t0 = System.currentTimeMillis();
+                int r = stopped ? Link.LOST : l.run();
+                link = null;
+                if (stopped) {
                     return;
                 }
-                status = netOk ? "Reconnecting..." : "No internet";
-                MainActivity.note(this, "heartbeat: " + e);
-                updateNotification(status);
+                if (r == 401) {  // the phone was removed on the server: stop cleanly, the app asks to connect again
+                    removed(sp);
+                    return;
+                }
+                if (r == Link.LOST) {
+                    refused = failed = 0;
+                    if (System.currentTimeMillis() - t0 > 30000) {
+                        wait = 1;
+                    }
+                } else if (r == Link.NO_REACH) {
+                    if (++failed == 7 && !alerted) {  // about a minute of tries on a network that claims to work
+                        alerted = true;
+                        alertNoInternet();
+                    }
+                } else if (r == 404 || ++refused >= 6) {  // server without the direct link: use the older tunnel for a while
+                    refused = 0;
+                    frpUntil = System.currentTimeMillis() + 30 * 60000L;
+                    MainActivity.note(this, "no direct link (" + r + "), using the older tunnel");
+                    continue;
+                }
+                say("Reconnecting...");
+            } catch (Throwable e) {
+                MainActivity.note(this, "loop: " + e);
             }
-            for (int i = 0; i < hbSecs && !stopped; i++) {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    return;
-                }
+            if (pause(wait * 1000L + (long) (Math.random() * 700))) {
+                wait = 1;
+            } else {
+                wait = Math.min(60, wait * 2);
             }
         }
+    }
+
+    private void removed(SharedPreferences sp) {
+        status = "Disconnected by the server. Open the app and tap Connect.";
+        sp.edit().putBoolean("enabled", false).apply();
+        updateNotification(status);
+        KeepAlive.off(this);
+        stopSelf();
+    }
+
+    private void say(String s) {
+        if (!s.equals(status)) {
+            status = s;
+            updateNotification(s);
+        }
+    }
+
+    /** Settings, questions and messages that arrive over the link. */
+    private void fromServer(Link l, String json) {
+        try {
+            JSONObject m = new JSONObject(json);
+            if (m.has("lanes")) {
+                l.grow(m.getInt("lanes"));
+                return;
+            }
+            if ("info".equals(m.optString("q"))) {
+                l.sendReport();
+                return;
+            }
+            if (m.optBoolean("update")) {
+                Updater.background(this, true);
+                return;
+            }
+            if (viaFrp) {
+                stopFrpc();
+                viaFrp = false;
+            }
+            settings(m);
+            carriedAt = l.carried.get();
+            carriedToday = m.optLong("carried_today", carriedToday);
+            publicIp = m.optString("ip", publicIp);
+            if (alerted) {
+                alerted = false;
+                cancelNotice(2);
+            }
+            say("Connected");
+            Updater.background(this, false);
+        } catch (Throwable e) {
+            MainActivity.note(this, "server message: " + e);
+        }
+    }
+
+    private void settings(JSONObject hb) throws Exception {
+        SharedPreferences sp = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        String panel = sp.getString("panel", ""), token = sp.getString("token", "");
+        MainActivity.markCrashSent(this);  // the server has the crash report now
+        hbSecs = Math.max(10, Math.min(120, hb.optInt("hb_secs", hbSecs)));
+        wakeMode = hb.optString("wake", wakeMode);
+        sp.edit().putInt("hb_secs", hbSecs).putString("wake", wakeMode).apply();
+        applyWake();
+        JSONArray cmds = hb.optJSONArray("commands");
+        for (int i = 0; cmds != null && i < cmds.length(); i++) {
+            // this app has no remote controls: say so, so the server does not keep asking
+            sendAck(panel, token, cmds.getJSONObject(i).getInt("id"), false, "not supported by this app");
+        }
+        JSONArray notices = hb.optJSONArray("notices");
+        if (notices != null && notices.length() > 0) {
+            JSONArray ids = new JSONArray();
+            for (int i = 0; i < notices.length(); i++) {
+                JSONObject n = notices.getJSONObject(i);
+                showNotice(this, 1000 + n.getInt("id"), n.optString("title", "NodeMax"), n.optString("body", ""));
+                ids.put(n.getInt("id"));
+            }
+            try {
+                http("POST", panel + "/agent/notice_ack", token, new JSONObject().put("ids", ids).toString());
+            } catch (Exception e) {
+                MainActivity.note(this, "notice ack: " + e);
+            }
+        }
+    }
+
+    /** One check-in with the older frpc tunnel. Returns false when the server no longer knows this phone. */
+    private boolean frpRound(SharedPreferences sp, String panel, String token) {
+        stayAwake(20000);
+        try {
+            viaFrp = true;
+            JSONObject hb = new JSONObject(http("POST", panel + "/agent/heartbeat", token, info(sp, true).toString()));
+            String hash = hb.getString("cfg_hash");
+            if (!hash.equals(cfgHash) || !frpcAlive()) {
+                startFrpc(panel, token);
+                cfgHash = hash;
+            }
+            settings(hb);
+            if (!"never".equals(wakeMode)) {
+                synchronized (this) {
+                    wake.acquire();  // this tunnel drops if the phone sleeps
+                }
+            }
+            say(frpcAlive() ? "Connected" : "Tunnel program not running");
+            Updater.background(this, false);
+        } catch (Exception e) {
+            if (String.valueOf(e.getMessage()).contains("HTTP 401")) {
+                removed(sp);
+                return false;
+            }
+            MainActivity.note(this, "check-in: " + e);
+            say(netOk ? "Reconnecting..." : "No internet");
+        }
+        return true;
     }
 
     // ----------------------------------------------------------------- frpc
@@ -326,6 +598,7 @@ public class FrpcService extends Service {
         if (frpc != null) {
             frpc.destroy();
             frpc = null;
+            cfgHash = "";
         }
     }
 
@@ -341,44 +614,6 @@ public class FrpcService extends Service {
     }
 
     // --------------------------------------------- internet on but not working
-    /**
-     * Every 40 seconds, while the phone says it has a network, make one tiny real request.
-     * Three failures in a row (about two minutes) means the internet is on but not working:
-     * the person gets a notification, once per incident.
-     */
-    private void netWatchLoop() {
-        while (!stopped) {
-            try {
-                Thread.sleep(40000L);
-            } catch (InterruptedException e) {
-                return;
-            }
-            try {
-                if (!hasNetwork()) {       // no network at all (flight mode, no signal): Android already shows that
-                    netOk = false;
-                    strikes = 0;
-                    continue;
-                }
-                if (internetOk()) {
-                    if (alerted) {
-                        cancelNotice(2);
-                    }
-                    netOk = true;
-                    alerted = false;
-                    strikes = 0;
-                    continue;
-                }
-                netOk = false;
-                strikes++;
-                if (strikes >= 3 && !alerted) {
-                    alerted = true;
-                    alertNoInternet();
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
     private boolean hasNetwork() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -389,32 +624,10 @@ public class FrpcService extends Service {
         }
     }
 
-    /** Real internet check: any one of two small requests working is enough. */
-    private boolean internetOk() {
-        String[] urls = {"https://connectivitycheck.gstatic.com/generate_204", "https://www.google.com/generate_204"};
-        for (String u : urls) {
-            try {
-                HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
-                c.setConnectTimeout(5000);
-                c.setReadTimeout(5000);
-                c.setUseCaches(false);
-                c.setInstanceFollowRedirects(false);
-                int code = c.getResponseCode();
-                c.disconnect();
-                if (code >= 200 && code < 400) {
-                    return true;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return false;
-    }
-
     private void alertNoInternet() {
-        MainActivity.note(this, "internet on but not working: 3 checks failed");
+        MainActivity.note(this, "network on but the server could not be reached");
         showNotice(this, 2, "Internet is not working",
-                "Your phone is connected to a network but the internet did not work in 3 checks. "
-                        + "Check mobile data, signal or your recharge. You earn only while it works.");
+                "Your phone is on a network but could not reach NodeMax for a minute. Check mobile data, signal or the recharge.");
     }
 
     private void cancelNotice(int id) {
@@ -426,12 +639,15 @@ public class FrpcService extends Service {
 
     /** Shows a message from NodeMax. Used for server notifications, push messages and the internet warning. */
     static void showNotice(Context ctx, int id, String title, String body) {
+        showNotice(ctx, id, title, body, new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP));
+    }
+
+    static void showNotice(Context ctx, int id, String title, String body, Intent open) {
         try {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm == null) {
                 return;
             }
-            Intent open = new Intent(ctx, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
             PendingIntent pi = PendingIntent.getActivity(ctx, id, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.Builder b;
             if (Build.VERSION.SDK_INT >= 26) {
@@ -503,21 +719,20 @@ public class FrpcService extends Service {
     }
 
     // ----------------------------------------------------------------- info
-    private JSONObject info(SharedPreferences sp) throws Exception {
+    private synchronized JSONObject info(SharedPreferences sp, boolean needIp) throws Exception {
         JSONObject o = new JSONObject();
         long nowMs = System.currentTimeMillis();
-        if (cachedIp == null || nowMs - cachedIpAt > 120000L) {  // one lookup per 2 minutes: fewer radio wake-ups
+        if (needIp && (cachedIp == null || nowMs - cachedIpAt > 600000L)) {  // on the direct link the server sees the address itself
             String fresh = fetchPublicIp();
             if (fresh != null) {
                 cachedIp = fresh;
                 cachedIpAt = nowMs;
             }
         }
-        String ip = cachedIp;
-        if (ip != null) {
-            publicIp = ip;
+        if (needIp && cachedIp != null) {
+            publicIp = cachedIp;
+            o.put("ip", cachedIp);
         }
-        o.put("ip", ip);
         maybeLocate(sp);
         if (locAt > 0) {  // approximate position (about 1 km), refreshed at most once an hour
             JSONObject l = new JSONObject();
@@ -527,9 +742,9 @@ public class FrpcService extends Service {
             o.put("loc", l);
         }
         o.put("app_ver", MainActivity.appVersion(this));
-        if (selfTestJson != null) {
-            o.put("selftest", new JSONObject(selfTestJson));
-        }
+        long[] used = meter(this);
+        o.put("net", new JSONObject().put("day", getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getString("m_day", ""))
+                .put("mobile", used[0]).put("wifi", used[1]));
         String crash = MainActivity.pendingCrashReport(this);
         if (crash != null) {
             o.put("crash", crash);
@@ -562,8 +777,8 @@ public class FrpcService extends Service {
                 if (level >= 0 && scale > 0) {
                     pct = level * 100 / scale;
                 }
-                int st = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-                chargingNow = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL;
+                chargingNow = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                applyWake();
                 o.put("charging", chargingNow);
             }
         } catch (Exception e) {
@@ -676,96 +891,6 @@ public class FrpcService extends Service {
         }
     }
 
-    // ------------------------------------------------------- regular internet test
-    private void selfTestLoop() {
-        try {
-            Thread.sleep(8000);
-        } catch (InterruptedException e) {
-            return;
-        }
-        while (!stopped) {
-            try {
-                runSelfTest();
-            } catch (Exception e) {
-                MainActivity.note(this, "selftest: " + e);
-            }
-            for (int i = 0; i < selfSecs && !stopped; i++) {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    return;
-                }
-            }
-        }
-    }
-
-    /** 5 requests at once (one of them by IP so DNS problems show up separately). */
-    private void runSelfTest() throws Exception {
-        final String[] urls = {
-                "https://www.google.com/generate_204",
-                "https://connectivitycheck.gstatic.com/generate_204",
-                "https://www.cloudflare.com/cdn-cgi/trace",
-                "https://1.1.1.1/cdn-cgi/trace",
-                "https://www.gstatic.com/generate_204"};
-        final long[] ms = new long[urls.length];
-        final String[] err = new String[urls.length];
-        Thread[] ts = new Thread[urls.length];
-        for (int i = 0; i < urls.length; i++) {
-            final int n = i;
-            ts[i] = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    long t0 = System.currentTimeMillis();
-                    try {
-                        HttpURLConnection c = (HttpURLConnection) new URL(urls[n]).openConnection();
-                        c.setConnectTimeout(7000);
-                        c.setReadTimeout(7000);
-                        c.setUseCaches(false);
-                        c.setInstanceFollowRedirects(false);
-                        int code = c.getResponseCode();
-                        c.disconnect();
-                        if (code >= 200 && code < 400) {
-                            ms[n] = System.currentTimeMillis() - t0;
-                        } else {
-                            err[n] = "HTTP " + code;
-                        }
-                    } catch (Exception e) {
-                        err[n] = e.getClass().getSimpleName();
-                    }
-                }
-            });
-            ts[i].start();
-        }
-        for (Thread t : ts) {
-            t.join(15000);
-        }
-        int ok = 0;
-        java.util.ArrayList<Long> good = new java.util.ArrayList<Long>();
-        String firstErr = null;
-        for (int i = 0; i < urls.length; i++) {
-            if (ms[i] > 0) {
-                ok++;
-                good.add(ms[i]);
-            } else if (firstErr == null) {
-                firstErr = Uri.parse(urls[i]).getHost() + ": " + (err[i] == null ? "timeout" : err[i]);
-            }
-        }
-        java.util.Collections.sort(good);
-        long med = good.isEmpty() ? 0 : good.get(good.size() / 2);
-        JSONObject o = new JSONObject();
-        o.put("ok", ok);
-        o.put("n", urls.length);
-        o.put("ms", med);
-        if (firstErr != null && ok < urls.length) {
-            o.put("err", firstErr);
-        }
-        selfTestJson = o.toString();
-        if (ok > 0) {
-            netOk = true;
-        }
-        selfTest = ok + "/" + urls.length + (ok > 0 ? " OK, " + med + " ms" : " - no internet");
-    }
-
     // ----------------------------------------------------------------- http
     static String http(String method, String url, String token, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
@@ -838,11 +963,12 @@ public class FrpcService extends Service {
         }
         PendingIntent pi = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE);
-        return b.setContentTitle("NodeMax is sharing your internet")
+        return b.setContentTitle("NodeMax")
                 .setContentText(text)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(pi)
                 .setOngoing(true)
+                .setShowWhen(false)
                 .build();
     }
 

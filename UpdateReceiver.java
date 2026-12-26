@@ -16,6 +16,10 @@ public class UpdateReceiver extends BroadcastReceiver {
             Intent ask = Build.VERSION.SDK_INT >= 33 ? in.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class) : (Intent) in.getParcelableExtra(Intent.EXTRA_INTENT);
             if (ask != null) {
                 ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (!MainActivity.visible) {  // Android does not let a background app open the install screen: offer it
+                    FrpcService.showNotice(c, 3, "NodeMax update ready", "Tap to install the new version.", ask);
+                    return;
+                }
                 try {
                     c.startActivity(ask);
                 } catch (Exception e) {
