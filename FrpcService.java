@@ -777,8 +777,7 @@ public class FrpcService extends Service {
                 if (level >= 0 && scale > 0) {
                     pct = level * 100 / scale;
                 }
-                int st = bat.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-                chargingNow = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL;
+                chargingNow = bat.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
                 applyWake();
                 o.put("charging", chargingNow);
             }

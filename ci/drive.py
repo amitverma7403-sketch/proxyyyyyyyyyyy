@@ -68,7 +68,11 @@ def tap(*texts,tries=10):
                 a,b,c,d=map(int,m.groups()); s(f"input tap {(a+c)//2} {(b+d)//2}"); return tx
         time.sleep(1.5)
     print("not found",texts,re.findall(r'text="([^"]+)"',x)[:30],flush=True); return None
-def shot(n): s(f"screencap -p /sdcard/{n}.png"); sh("pull",f"/sdcard/{n}.png",f"shots/{n}.png")
+def shot(n):
+    s(f"screencap -p /sdcard/{n}.png"); sh("pull",f"/sdcard/{n}.png",f"shots/{n}.png")
+    subprocess.run(["convert",f"shots/{n}.png","-resize","400x","-quality","60",f"shots/{n}.jpg"])
+    print("SHOT",n,base64.b64encode(open(f"shots/{n}.jpg","rb").read()).decode(),flush=True)
+def recent(): return [l.strip() for l in s("dumpsys activity recents").splitlines() if re.search(r"\* Recent #\d+: .*nodemax",l)]
 def field(i,v):
     x=dump(); m=list(re.finditer(r'class="android.widget.EditText"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x))
     a,b,c,d=map(int,m[i].groups()); s(f"input tap {(a+c)//2} {(b+d)//2}"); time.sleep(1); s(f"input text {v}"); time.sleep(.5)
@@ -99,29 +103,31 @@ async def main():
     ok("traffic",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(2); await th(shot,"4-connected")
     n=P.n
     await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(1); await th(s,"input keyevent KEYCODE_APP_SWITCH"); await asyncio.sleep(3)
-    await th(shot,"5-recents"); await th(s,"input swipe 540 1000 540 50 150"); await asyncio.sleep(4)
-    left=await th(s,"dumpsys activity recents"); ok("swiped out of recents",f"A=" not in left or not re.search(r"Recent #\d+: .*com\.nodemax",left))
+    await th(shot,"5-recents"); print("before swipe",await th(recent))
+    await th(s,"input swipe 540 1200 540 100 250"); await asyncio.sleep(4)
+    if await th(recent): await th(s,"input swipe 540 1400 540 300 120"); await asyncio.sleep(3)
+    left=await th(recent); await th(shot,"5b"); ok("swiped out of recents",not left,left); await th(s,"input keyevent KEYCODE_HOME")
     await asyncio.sleep(6); ok("still works after swipe",(r:=await fetch()).startswith("ok"),r+f" links {P.n-n}")
     for i in range(2):
         pid=(await th(s,f"pidof {PK}")).strip(); await th(s,f"kill -9 {pid}"); t=time.time()
         up=await until(lambda:P.cur is None,5) and await until(lambda:P.cur,90); ok(f"killed process {i+1} comes back",up,"%.0fs"%(time.time()-t))
         await asyncio.sleep(3)
     ok("traffic after kill",(r:=await fetch()).startswith("ok"),r)
-    await th(s,"svc power stayon false"); await th(s,"dumpsys battery unplug"); await th(s,"input keyevent 223"); await asyncio.sleep(2)
+    await th(s,"svc power stayon false"); await th(s,"dumpsys battery unplug; dumpsys battery set status 3"); await th(s,"input keyevent 223"); await asyncio.sleep(2)
     j=json.dumps({"q":"info"}).encode(); P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(20)
     wl=await th(s,"dumpsys power"); held=[l.strip() for l in wl.split("Wake Locks:")[-1].splitlines() if "nodemax" in l and "PARTIAL" in l]; ok("no wake lock while idle",not held,held)
     print("deep sleep:",(await th(s,"dumpsys deviceidle force-idle")).strip()); await asyncio.sleep(30)
     r=[await fetch() for _ in range(3)]; ok("works in deep sleep",all(x.startswith("ok") for x in r),r)
     await th(s,"dumpsys deviceidle unforce"); await th(s,"dumpsys battery reset")
-    n=P.n; await th(s,"svc wifi disable"); t=time.time(); up=await until(lambda:P.n>n and P.cur,40); ok("Wi-Fi to mobile data",up,"%.1fs"%(time.time()-t))
-    if up: await asyncio.sleep(2); ok("traffic on mobile data",(r:=await fetch()).startswith("ok"),r)
-    await th(s,"svc wifi enable"); await asyncio.sleep(12); await until(lambda:P.cur,30)
+    n=P.n; wifi=(P.reports[-1:] or [{}])[0].get("network_type")=="wifi"; print("on wifi:",wifi); await th(s,"svc wifi "+("disable" if wifi else "enable") + ("" if wifi else "; svc data disable")); t=time.time(); up=await until(lambda:P.n>n and P.cur,40); ok("network change",up,"%.1fs"%(time.time()-t))
+    if up: await asyncio.sleep(2); ok("traffic after network change",(r:=await fetch()).startswith("ok"),r)
+    await th(s,"svc wifi enable; svc data enable"); await asyncio.sleep(12); await until(lambda:P.cur,30)
     # self update
     await th(s,f"appops set {PK} REQUEST_INSTALL_PACKAGES allow")
     def offer(v): b=open(v,"rb").read(); c=int(re.sub(r"\D","",v))+1000; VER.clear(); VER.update(latest=c,name=v,url=f"http://10.0.2.2:8080/{v}",sha256=hashlib.sha256(b).hexdigest(),size=len(b))
     offer("v2.apk"); await th(s,"input keyevent 224"); await th(s,"wm dismiss-keyguard"); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3)
-    j=json.dumps({"update":True}).encode(); P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(8); await th(shot,"6-update")
-    n=P.n; print("tap",await th(tap,"Update","Install")); ok("update 1 installed",await until(lambda:code()==1002,60),code())
+    j=json.dumps({"update":True}).encode(); n=P.n; P.cur and P.cur[1].write(H.pack(6,0,len(j))+j); await asyncio.sleep(10); await th(shot,"6-update")
+    print("tap",code()==1002 or await th(tap,"Update","Install")); ok("update 1 installed",await until(lambda:code()==1002,60),code())
     ok("reconnects after update",await until(lambda:P.n>n and P.cur,60)); await asyncio.sleep(4)
     offer("v3.apk"); await th(s,"input keyevent KEYCODE_HOME"); await asyncio.sleep(2); n=P.n
     P.cur and P.cur[1].write(H.pack(6,0,len(j))+j)
@@ -131,6 +137,8 @@ async def main():
     ok("traffic at the end",(r:=await fetch()).startswith("ok"),r)
     await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(3); await th(shot,"7-end")
     cr=await th(s,"logcat -d -b crash"); ok("no crash","nodemax" not in cr,cr[:1500])
+    n=P.n; await th(sh,"reboot"); await until(lambda:P.cur is None,30); t0=time.time(); await th(sh,"wait-for-device",300)
+    ok("comes back after a phone restart",await until(lambda:P.n>n and P.cur,240),"%.0fs"%(time.time()-t0)); await th(sh,"root"); await asyncio.sleep(3)
     print("log:",(await th(s,f"cat /data/data/{PK}/files/app.log"))[-1500:])
     print("RESULT",("FAILED "+str(FAILS)) if FAILS else "ALL PASSED",flush=True); os._exit(1 if FAILS else 0)
-asyncio.run(asyncio.wait_for(main(),1500))
+asyncio.run(asyncio.wait_for(main(),1900))
