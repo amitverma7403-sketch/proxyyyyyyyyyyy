@@ -7,12 +7,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ConnectException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
-import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -63,11 +64,16 @@ final class Link {
 
     private static final int OPEN = 1, DATA = 2, CLOSE = 3, WIN = 4, PING = 5, JSON = 6, OPENED = 7, PONG = 8;
     private static final int CHUNK = 16384, UP_WIN = 1 << 20, LANE_FULL = 1 << 20, LANE_OK = 1 << 18, MAX_STREAMS = 1100;
-    private static final long STEP_MS = 300, CONNECT_MS = 10000, DNS_MS = 120000;
+    private static final long STEP_MS = 250, CONNECT_MS = 10000, DNS_MS = 120000, DNS_OLD_MS = 6 * 3600000L;
 
     final AtomicLong carried = new AtomicLong();
     final AtomicLong opened = new AtomicLong();
     final AtomicInteger active = new AtomicInteger();
+    // small counters for the panel, so a problem on one phone can be seen from there
+    final AtomicInteger ok4 = new AtomicInteger(), ok6 = new AtomicInteger(), slow4 = new AtomicInteger(), slow6 = new AtomicInteger();
+    final AtomicInteger dnsOk = new AtomicInteger(), dnsBackup = new AtomicInteger(), dnsBad = new AtomicInteger();
+    private volatile long avoid4Until = 0;  // IPv4 did not answer lately: try IPv6 first until then
+    private int bad4 = 0;                   // io thread only
     volatile long lastRx = 0;
     volatile boolean up = false;
 
@@ -77,7 +83,9 @@ final class Link {
     private final Lane[] lanes = new Lane[4];
     private final Selector selector;
     private final ConcurrentLinkedQueue<Runnable> tasks = new ConcurrentLinkedQueue<Runnable>();
-    private final ThreadPoolExecutor dns = new ThreadPoolExecutor(16, 16, 15, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
+    // one lookup per name at a time, so 64 is far more than ever runs; they end by themselves when idle
+    private final ThreadPoolExecutor dns = new ThreadPoolExecutor(64, 64, 15, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
+    private final Map<String, List<Object[]>> lookups = new HashMap<String, List<Object[]>>();  // name -> streams waiting for it
     private final Map<String, Object[]> dnsCache = new ConcurrentHashMap<String, Object[]>();
     private final PriorityQueue<Timer> timers = new PriorityQueue<Timer>();  // only while a site is being connected
     private volatile boolean stopped = false;
@@ -90,6 +98,7 @@ final class Link {
         this.host = host;
         this.selector = Selector.open();
         dns.allowCoreThreadTimeOut(true);
+        backup.allowCoreThreadTimeOut(true);
     }
 
     /** Connects and works until the link ends. Blocking. Returns LOST, NO_REACH or the server's HTTP code. */
@@ -134,6 +143,7 @@ final class Link {
             }
         }
         dns.shutdownNow();
+        backup.shutdownNow();
         selector.wakeup();
         if (lanes[0] == null) {  // the loop that normally closes it never started
             try {
@@ -437,7 +447,8 @@ final class Link {
         int port, next = 0, open = 0, credit = UP_WIN, unacked = 0;
         int failCode = 4;
         long deadline;
-        boolean gone = false, closeAfter = false;
+        boolean gone = false, closeAfter = false, gotData = false;
+        long lastWrite = 0;
 
         Stream(Lane lane, int sid) {
             this.lane = lane;
@@ -446,7 +457,12 @@ final class Link {
 
         void fail(int code) {
             if (!gone && ch == null) {
-                dnsCache.remove(name == null ? "" : name);
+                if (code == 3 || code == 9) {  // these addresses did not work: look the name up again next time
+                    Object[] old = dnsCache.get(name == null ? "" : name);
+                    if (old != null) {
+                        old[1] = 0L;
+                    }
+                }
                 lane.frame(OPENED, sid, new byte[]{(byte) code});
                 drop(false);
             }
@@ -458,6 +474,9 @@ final class Link {
                 return;
             }
             if (System.currentTimeMillis() > deadline) {
+                for (Try t : attempts) {
+                    note(t, false);
+                }
                 fail(9);
                 return;
             }
@@ -466,6 +485,20 @@ final class Link {
                     fail(failCode);
                 }
                 return;
+            }
+            if (next == 0 && addrs.length > 1 && System.currentTimeMillis() < avoid4Until) {
+                ArrayList<InetAddress> o = new ArrayList<InetAddress>();
+                for (InetAddress x : addrs) {
+                    if (!(x instanceof Inet4Address)) {
+                        o.add(x);
+                    }
+                }
+                for (InetAddress x : addrs) {
+                    if (x instanceof Inet4Address) {
+                        o.add(x);
+                    }
+                }
+                addrs = o.toArray(new InetAddress[0]);
             }
             InetAddress a = addrs[next++];
             if (next < addrs.length) {
@@ -477,7 +510,7 @@ final class Link {
                 c.configureBlocking(false);
                 c.socket().setTcpNoDelay(true);
                 boolean now = c.connect(new InetSocketAddress(a, port));
-                Try t = new Try(this, c);
+                Try t = new Try(this, c, !(a instanceof Inet4Address));
                 open++;
                 attempts.add(t);
                 if (now) {
@@ -497,8 +530,12 @@ final class Link {
 
         void connected(Try t) throws IOException {
             ch = t.ch;
+            note(t, true);
             for (Try o : attempts) {
                 if (o != t) {
+                    if (System.currentTimeMillis() - o.at > 2000) {
+                        note(o, false);  // had plenty of time and still lost
+                    }
                     shut(o.ch);
                 }
             }
@@ -541,6 +578,7 @@ final class Link {
                 while (!pend.isEmpty()) {
                     ByteBuffer b = pend.peek();
                     int n = ch.write(b);
+                    lastWrite = System.currentTimeMillis();
                     carried.addAndGet(n);
                     unacked += n;
                     if (b.hasRemaining()) {
@@ -586,6 +624,7 @@ final class Link {
                     f[6] = (byte) n;
                     rbuf.get(f, 7, n);
                     credit -= n;
+                    gotData = true;
                     carried.addAndGet(n);
                     lane.push(f);
                 }
@@ -600,6 +639,12 @@ final class Link {
                 closeAfter = true;  // hand over what we still hold, then close
                 interest();
             } else {
+                if (gotData && System.currentTimeMillis() - lastWrite > 3000 && ch != null) {
+                    try {  // the exchange is over: reset instead of a slow goodbye, which frees the carrier's port at once
+                        ch.socket().setSoLinger(true, 0);
+                    } catch (Exception ignored) {
+                    }
+                }
                 drop(false);
             }
         }
@@ -627,10 +672,28 @@ final class Link {
     private static final class Try {
         final Stream s;
         final SocketChannel ch;
+        final boolean v6;
+        final long at = System.currentTimeMillis();
 
-        Try(Stream s, SocketChannel ch) {
+        Try(Stream s, SocketChannel ch, boolean v6) {
             this.s = s;
             this.ch = ch;
+            this.v6 = v6;
+        }
+    }
+
+    /** Remembers which kind of address works on this network. Some carriers stall IPv4 while IPv6 is fine. */
+    private void note(Try t, boolean ok) {
+        if (t.v6) {
+            (ok ? ok6 : slow6).incrementAndGet();
+        } else {
+            (ok ? ok4 : slow4).incrementAndGet();
+            bad4 = ok ? 0 : bad4 + 1;
+            if (ok) {
+                avoid4Until = 0;
+            } else if (bad4 >= 3) {
+                avoid4Until = System.currentTimeMillis() + 5 * 60000L;
+            }
         }
     }
 
@@ -659,52 +722,210 @@ final class Link {
     }
 
     // ------------------------------------------------------------------ names to addresses
+    private final ThreadPoolExecutor backup = new ThreadPoolExecutor(16, 16, 15, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>());
+
+    private static boolean literal(String n) {
+        return n.indexOf(':') >= 0 || n.matches("[0-9.]+");
+    }
+
+    /**
+     * Finds the addresses of a site without ever letting a slow DNS server hold up other sites:
+     * plain IP addresses need no lookup, a known name is used at once (and refreshed on the side when it is old),
+     * equal names share one lookup, and when the carrier's DNS is silent for a second, public DNS is asked as well.
+     */
     private void lookUp(final Stream s, final String name, final int port) {
-        Object[] hit = dnsCache.get(name);
-        if (hit != null && (Long) hit[1] > System.currentTimeMillis()) {
-            begin(s, name, port, (InetAddress[]) hit[0], 0);
+        if (literal(name)) {
+            try {
+                InetAddress a = InetAddress.getByName(name);  // no network involved
+                boolean fine = test || isPublic(a);
+                begin(s, name, port, fine ? new InetAddress[]{a} : null, fine ? 0 : 2);
+            } catch (Exception e) {
+                begin(s, name, port, null, 4);
+            }
             return;
         }
+        Object[] hit = dnsCache.get(name);
+        long now = System.currentTimeMillis();
+        boolean fresh = hit != null && (Long) hit[1] > now;
+        boolean usable = hit != null && now - (Long) hit[2] < DNS_OLD_MS;
+        if (usable) {
+            begin(s, name, port, (InetAddress[]) hit[0], 0);
+            if (fresh) {
+                return;
+            }
+        }
+        synchronized (lookups) {
+            List<Object[]> w = lookups.get(name);
+            if (w != null) {
+                if (!usable) {
+                    w.add(new Object[]{s, port});
+                }
+                return;
+            }
+            w = new ArrayList<Object[]>();
+            if (!usable) {
+                w.add(new Object[]{s, port});
+            }
+            lookups.put(name, w);
+        }
+        final boolean[] over = {false, false};  // answered, carrier gave up
         try {
             dns.execute(new Runnable() {
                 @Override
                 public void run() {
                     InetAddress[] a = null;
-                    int code = 4;
                     try {
-                        ArrayList<InetAddress> v4 = new ArrayList<InetAddress>(), v6 = new ArrayList<InetAddress>();
-                        boolean hidden = false;
-                        for (InetAddress x : InetAddress.getAllByName(name)) {
-                            if (!test && !isPublic(x)) {
-                                hidden = true;
-                            } else if (x instanceof Inet4Address) {
-                                v4.add(x);
-                            } else {
-                                v6.add(x);
-                            }
-                        }
-                        v4.addAll(v6);  // the carrier's shared IPv4 address first, IPv6 if that is slow or missing
-                        a = v4.toArray(new InetAddress[0]);
-                        if (a.length == 0) {
-                            a = null;
-                            code = hidden ? 2 : 4;
-                        } else {
-                            if (dnsCache.size() > 2000) {
-                                dnsCache.clear();
-                            }
-                            dnsCache.put(name, new Object[]{a, System.currentTimeMillis() + DNS_MS});
-                        }
-                    } catch (UnknownHostException ignored) {
-                    } catch (Exception e) {
-                        code = 1;
+                        a = InetAddress.getAllByName(name);
+                    } catch (Exception ignored) {
                     }
-                    begin(s, name, port, a, code);
+                    if (a != null) {
+                        dnsOk.incrementAndGet();
+                        answer(name, a, over);
+                    } else {
+                        synchronized (over) {
+                            over[1] = true;  // let the public DNS decide, at once
+                            over.notifyAll();
+                        }
+                    }
                 }
             });
-        } catch (Exception e) {
-            begin(s, name, port, null, 1);
+            backup.execute(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (over) {
+                        try {
+                            if (!over[0] && !over[1]) {
+                                over.wait(1000);
+                            }
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        if (over[0]) {
+                            return;
+                        }
+                    }
+                    InetAddress[] a = null;
+                    for (int i = 0; i < 2 && a == null && !stopped; i++) {
+                        a = askPublicDns(name, i == 0 ? "1.1.1.1" : "8.8.8.8");
+                    }
+                    if (a != null) {
+                        dnsBackup.incrementAndGet();
+                    }
+                    answer(name, a, over);
+                }
+            });
+        } catch (Exception e) {  // the link is closing
+            answer(name, null, over);
         }
     }
+
+    /** The first good answer wins; "no such site" is only believed when the public DNS says so too. */
+    private void answer(String name, InetAddress[] all, boolean[] over) {
+        synchronized (over) {
+            if (over[0]) {
+                return;
+            }
+            over[0] = true;
+            over.notifyAll();
+        }
+        InetAddress[] a = null;
+        int code = 4;
+        if (all != null) {
+            ArrayList<InetAddress> v4 = new ArrayList<InetAddress>(), v6 = new ArrayList<InetAddress>();
+            for (InetAddress x : all) {
+                if (!test && !isPublic(x)) {
+                    code = 2;
+                } else if (x instanceof Inet4Address) {
+                    v4.add(x);
+                } else {
+                    v6.add(x);
+                }
+            }
+            v4.addAll(v6);  // the carrier's shared IPv4 address first, IPv6 if that is slow or missing
+            if (!v4.isEmpty()) {
+                a = v4.toArray(new InetAddress[0]);
+                if (dnsCache.size() > 2000) {
+                    dnsCache.clear();
+                }
+                long now = System.currentTimeMillis();
+                dnsCache.put(name, new Object[]{a, now + DNS_MS, now});
+            }
+        }
+        if (a == null) {
+            dnsBad.incrementAndGet();
+        }
+        List<Object[]> w;
+        synchronized (lookups) {
+            w = lookups.remove(name);
+        }
+        for (int i = 0; w != null && i < w.size(); i++) {
+            begin((Stream) w.get(i)[0], name, (Integer) w.get(i)[1], a, code);
+        }
+    }
+
+    /** One small DNS question over UDP. Returns null when there is no answer within 2 seconds. */
+    private InetAddress[] askPublicDns(String name, String server) {
+        DatagramSocket u = null;
+        try {
+            java.io.ByteArrayOutputStream q = new java.io.ByteArrayOutputStream();
+            int id = (int) (Math.random() * 65535);
+            q.write(new byte[]{(byte) (id >> 8), (byte) id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0});
+            for (String part : name.split("\\.")) {
+                byte[] b = part.getBytes("US-ASCII");
+                if (b.length == 0 || b.length > 63) {
+                    return null;
+                }
+                q.write(b.length);
+                q.write(b);
+            }
+            q.write(new byte[]{0, 0, 1, 0, 1});
+            u = new DatagramSocket();
+            u.setSoTimeout(2000);
+            InetSocketAddress to = new InetSocketAddress(InetAddress.getByName(test && testDns != null ? testDns : server), 53);
+            u.connect(to);  // answers from anyone else are ignored
+            byte[] out = q.toByteArray(), in = new byte[1500];
+            u.send(new DatagramPacket(out, out.length));
+            DatagramPacket p = new DatagramPacket(in, in.length);
+            u.receive(p);
+            ByteBuffer b = ByteBuffer.wrap(in, 0, p.getLength());
+            if ((b.getShort() & 0xffff) != id) {
+                return null;
+            }
+            b.position(6);
+            int n = b.getShort();
+            b.position(out.length);
+            ArrayList<InetAddress> found = new ArrayList<InetAddress>();
+            for (int i = 0; i < n; i++) {
+                int l;
+                while ((l = b.get() & 255) != 0) {
+                    if (l >= 192) {
+                        b.get();
+                        break;
+                    }
+                    b.position(b.position() + l);
+                }
+                int type = b.getShort();
+                b.position(b.position() + 6);
+                int len = b.getShort() & 0xffff;
+                if (type == 1 && len == 4) {
+                    byte[] ip = new byte[4];
+                    b.get(ip);
+                    found.add(InetAddress.getByAddress(ip));
+                } else {
+                    b.position(b.position() + len);
+                }
+            }
+            return found.isEmpty() ? null : found.toArray(new InetAddress[0]);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (u != null) {
+                u.close();
+            }
+        }
+    }
+
+    static String testDns = null;
 
     /** Never let the network reach the phone itself or the home network behind it, whatever a name points to. */
     private static boolean isPublic(InetAddress a) {

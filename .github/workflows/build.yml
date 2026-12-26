@@ -40,7 +40,7 @@ jobs:
           mv ic_launcher.xml app/src/main/res/drawable/ic_launcher.xml
           echo "android.useAndroidX=true" > gradle.properties
           echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
-          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/; s/versionName '0.1.0'/versionName '3.2'/" app/build.gradle
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/; s/versionName '0.1.0'/versionName '3.3'/" app/build.gradle
           grep -n "version" app/build.gradle
 
       - name: Signing key
@@ -83,5 +83,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          name: NodeMax 3.2 build ${{ github.run_number }}
+          name: NodeMax 3.3 build ${{ github.run_number }}
           files: NodeMax.apk
