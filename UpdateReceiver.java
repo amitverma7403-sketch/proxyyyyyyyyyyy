@@ -16,22 +16,27 @@ public class UpdateReceiver extends BroadcastReceiver {
             Intent ask = Build.VERSION.SDK_INT >= 33 ? in.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class) : (Intent) in.getParcelableExtra(Intent.EXTRA_INTENT);
             if (ask != null) {
                 ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                Updater.waiting = ask;  // opened as soon as the app is on the screen, if it is not now
                 if (!MainActivity.visible) {  // Android does not let a background app open the install screen: offer it
+                    NodeService.tellUpdate("needs a tap: this Android version asks before installing");
                     NodeService.showNotice(c, 3, "NodeMax update ready", "Tap to install the new version.", ask);
                     return;
                 }
                 try {
                     c.startActivity(ask);
+                    Updater.waiting = null;
                 } catch (Exception e) {
                     Updater.setMessage(c, "Open NodeMax and tap Update again.");
                 }
             }
             return;
         }
+        Updater.waiting = null;
         if (st == PackageInstaller.STATUS_SUCCESS) {
             Updater.setMessage(c, "");
             return;
         }
+        NodeService.tellUpdate("failed: Android refused the install (" + st + ")");
         String why = in.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
         String msg;
         if (st == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE || st == PackageInstaller.STATUS_FAILURE_CONFLICT) {

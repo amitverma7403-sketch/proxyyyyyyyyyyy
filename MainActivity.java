@@ -188,7 +188,8 @@ public class MainActivity extends Activity {
     // home screen views, filled by refresh()
     private TextView statusView, detailView, balanceView, todayView, totalView, rateView, payoutHint, warnText, acctView;
     private View statusDot, warnCard;
-    private TextView carriedRow, usedRow, connsRow, nameRow, phoneRow;
+    private TextView carriedRow, usedRow, connsRow, nameRow, phoneRow, simRow;
+    private Button simButton;
     private View autoCard, noticeCard;
     private Button connectButton, payoutButton;
     private LinearLayout noticeBox;
@@ -197,6 +198,7 @@ public class MainActivity extends Activity {
     private Button updateButton;
     private Updater.Info upd = null;
     private boolean updBusy = false;
+    private boolean updAuto = false;  // carry on with the update as soon as we know which one
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -493,6 +495,26 @@ public class MainActivity extends Activity {
         if ("home".equals(screen)) {
             loadMe();
         }
+        Intent ask = Updater.waiting;
+        if (ask != null) {  // the install window could not open earlier
+            Updater.waiting = null;
+            try {
+                startActivity(ask);
+            } catch (Throwable ignored) {
+            }
+        } else if (System.currentTimeMillis() - sp.getLong("upd_go", 0) < 10 * 60000L) {
+            // back from "Allow from this source": carry on without another tap. Android 11 restarts the app when that
+            // switch is turned on, so the wish to update is kept in storage and not in memory
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                sp.edit().remove("upd_go").apply();
+                if (upd != null) {
+                    startUpdate();
+                } else {
+                    updAuto = true;
+                    checkUpdate(true);
+                }
+            }
+        }
     }
 
     @Override
@@ -720,6 +742,10 @@ public class MainActivity extends Activity {
             }
         });
         c.addView(pick);
+        simNumber = sp.getString("sim_number", "");
+        if (simNumber.length() == 0) {
+            askSimNumber(false);  // Android's own window with the SIM's number opens by itself
+        }
         final TextView err = text("", 14, BAD, false);
         err.setPadding(0, dp(8), 0, 0);
         c.addView(err);
@@ -769,7 +795,12 @@ public class MainActivity extends Activity {
     }
 
     private void noSimNumber(boolean asked) {
-        if (asked && joinHint != null) {
+        if (!asked) {
+            return;
+        }
+        if ("home".equals(screen)) {
+            toast("Android could not read the SIM number. Check phone settings: Google, All services, Phone number sharing.");
+        } else if (joinHint != null) {
             joinHint.setText("This phone does not share its SIM number. Type it instead.");
         }
     }
@@ -784,8 +815,23 @@ public class MainActivity extends Activity {
             String n = tenDigits(com.google.android.gms.auth.api.identity.Identity.getSignInClient(this).getPhoneNumberFromIntent(data));
             if (n.length() == 10) {
                 simNumber = n;
-                joinPhone.setText(n);
-                joinHint.setText("This is the number of the SIM in this phone.");
+                sp.edit().putString("sim_number", n).apply();
+                if ("auth".equals(screen)) {
+                    joinPhone.setText(n);
+                    joinHint.setText("This is the number of the SIM in this phone.");
+                } else {
+                    simRow.setText("+91 " + n);
+                    simButton.setVisibility(View.GONE);
+                    final Link l = NodeService.link;
+                    if (l != null) {
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                l.sendReport();  // the dashboard shows it right away
+                            }
+                        }).start();
+                    }
+                }
             }
         } catch (Throwable e) {
             noSimNumber(true);
@@ -827,6 +873,7 @@ public class MainActivity extends Activity {
             b.put("model", Build.MANUFACTURER + " " + Build.MODEL);
             b.put("sim", simNumber.length() == 0 ? "unknown" : simNumber.equals(phone) ? "same" : "different");
             b.put("confirm", confirm);
+            b.put("sim_number", simNumber);
         } catch (Exception ignored) {
         }
         busy = true;
@@ -979,8 +1026,20 @@ public class MainActivity extends Activity {
         if (!App.COMMERCIAL) {
             nameRow = row(a, "Name", true);
             phoneRow = row(a, "Mobile number", true);
+            simRow = row(a, "SIM number", true);
+            String sn = sp.getString("sim_number", "");
+            simRow.setText(sn.length() == 10 ? "+91 " + sn : "Not checked");
             row(a, "Model", true).setText(Build.MANUFACTURER + " " + Build.MODEL);
             row(a, "Android", false).setText(Build.VERSION.RELEASE);
+            simButton = button("Read the number from the SIM", 1);
+            simButton.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    askSimNumber(true);
+                }
+            });
+            simButton.setVisibility(sn.length() == 10 ? View.GONE : View.VISIBLE);
+            a.addView(simButton);
         }
         acctView = text("", 14, MUTE, false);
         acctView.setPadding(0, dp(6), 0, 0);
@@ -1214,6 +1273,10 @@ public class MainActivity extends Activity {
                         } else if (i.latest > Updater.myCode(MainActivity.this) && i.url.length() > 0) {
                             upd = i;
                             showUpdate(i, manual);
+                            if (updAuto) {
+                                updAuto = false;
+                                startUpdate();
+                            }
                         } else {
                             upd = null;
                             if (updateCard != null) {
@@ -1247,9 +1310,15 @@ public class MainActivity extends Activity {
             return;
         }
         if (!Updater.ensurePermission(this)) {
-            toast("Switch on 'Allow from this source' for NodeMax, go back, and tap Update again.");
+            sp.edit().putLong("upd_go", System.currentTimeMillis()).commit();  // on disk before Android may stop the app
+            toast("Switch on 'Allow from this source' and go back. The update starts by itself.");
             return;
         }
+        if (Updater.running) {
+            toast("The update is already being installed.");
+            return;
+        }
+        Updater.running = true;
         updBusy = true;
         updateButton.setEnabled(false);
         updateButton.setText("Downloading...");
@@ -1279,6 +1348,7 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     err = e.getMessage() == null ? "The update failed. Try again." : e.getMessage();
                 }
+                Updater.running = false;
                 final String fe = err;
                 ui.postDelayed(new Runnable() {
                     @Override

@@ -105,6 +105,9 @@ final class Updater {
         File dir = new File(c.getCacheDir(), "update");
         dir.mkdirs();
         File out = new File(dir, "NodeMax.apk");
+        if (info.sha256.length() == 64 && out.length() > 0 && info.sha256.equalsIgnoreCase(sha(out))) {
+            return out;  // this version is already on the phone: never download it twice
+        }
         HttpURLConnection h = (HttpURLConnection) new URL(info.url).openConnection();
         h.setConnectTimeout(15000);
         h.setReadTimeout(30000);
@@ -155,6 +158,32 @@ final class Updater {
         return out;
     }
 
+    private static String sha(File f) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            InputStream in = new FileInputStream(f);
+            try {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    md.update(buf, 0, n);
+                }
+            } finally {
+                in.close();
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Android's install window, waiting to be shown because the app was not on the screen when it arrived. */
+    static volatile Intent waiting = null;
+
     /** True when this app may install apps. If not, opens the one settings page where the person switches that on. */
     static boolean ensurePermission(Context c) {
         if (Build.VERSION.SDK_INT < 26 || c.getPackageManager().canRequestPackageInstalls()) {
@@ -201,7 +230,7 @@ final class Updater {
         }
     }
 
-    private static volatile boolean running = false;
+    static volatile boolean running = false;  // one update at a time, whoever started it
 
     /**
      * Called by the service: looks for a newer build every 6 hours, or at once when the server asks (push).
@@ -222,6 +251,7 @@ final class Updater {
                 try {
                     Info i = check(c);
                     if (i == null || i.latest <= myCode(c) || i.url.length() == 0) {
+                        NodeService.tellUpdate(i == null ? "could not read the update" : "already up to date");
                         return;
                     }
                     // one automatic try per build and day, so a phone that cannot install does not download it again and again
@@ -230,11 +260,16 @@ final class Updater {
                     }
                     sp.edit().putLong("upd_code", i.latest).putLong("upd_tried", now).apply();
                     if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
+                        NodeService.tellUpdate("needs a tap: open the app and tap Update");
                         NodeService.showNotice(c, 3, "NodeMax update ready", "Open the app and tap Update.");
                         return;
                     }
-                    install(c, download(c, i, null));
+                    NodeService.tellUpdate("downloading");
+                    File f = download(c, i, null);
+                    NodeService.tellUpdate("installing");
+                    install(c, f);
                 } catch (Throwable e) {
+                    NodeService.tellUpdate("failed: " + e.getMessage());
                     MainActivity.note(c, "background update: " + e.getMessage());
                 } finally {
                     running = false;

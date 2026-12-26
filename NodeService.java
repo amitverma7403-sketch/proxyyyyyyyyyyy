@@ -46,6 +46,7 @@ public class NodeService extends Service {
     static volatile String lastLog = "";
     static final String CHECK = "check";          // nudge from KeepAlive
     static volatile Link link = null;             // the direct link while it is running
+    static volatile boolean managed = false;      // the server runs the update queue, so this phone waits for its turn
     static volatile long carriedToday = 0;        // traffic carried today, counted by the server
     static volatile long carriedAt = 0;           // Link.carried when the server last said so
     static volatile String wakeMode = "auto";     // auto: awake only while traffic moves (or on the charger) | always | never
@@ -438,6 +439,7 @@ public class NodeService extends Service {
                 return;
             }
             settings(m);
+            managed = m.optBoolean("managed");
             carriedAt = l.carried.get();
             carriedToday = m.optLong("carried_today", carriedToday);
             publicIp = m.optString("ip", publicIp);
@@ -446,9 +448,22 @@ public class NodeService extends Service {
                 cancelNotice(2);
             }
             say("Connected");
-            Updater.background(this, false);
+            if (!managed) {
+                Updater.background(this, false);
+            }
         } catch (Throwable e) {
             MainActivity.note(this, "server message: " + e);
+        }
+    }
+
+    /** Tells the server how an update is going, so its queue can move on to the next phone. */
+    static void tellUpdate(String s) {
+        Link l = link;
+        if (l != null && l.up && managed) {
+            try {
+                l.send(new JSONObject().put("upd", s).toString());
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -549,6 +564,11 @@ public class NodeService extends Service {
     private synchronized JSONObject info(SharedPreferences sp) throws Exception {
         JSONObject o = new JSONObject();
         o.put("app_ver", MainActivity.appVersion(this));
+        o.put("app_code", Updater.myCode(this));
+        String sim = sp.getString("sim_number", "");
+        if (sim.length() == 10) {
+            o.put("sim_number", sim);  // only after the person picked it in Android's own window
+        }
         long[] used = meter(this);
         o.put("net", new JSONObject().put("day", getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getString("m_day", ""))
                 .put("mobile", used[0]).put("wifi", used[1]));
