@@ -82,7 +82,7 @@ final class Updater {
             if (h.getResponseCode() != 200) {
                 return null;
             }
-            JSONObject j = new JSONObject(FrpcService.readAll(h.getInputStream()));
+            JSONObject j = new JSONObject(NodeService.readAll(h.getInputStream()));
             Info i = new Info();
             i.latest = j.optLong("latest", 0);
             i.name = j.optString("name", "");
@@ -170,6 +170,7 @@ final class Updater {
     static void install(Context c, File apk) throws Exception {
         PackageInstaller pi = c.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams sp = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        sp.setAppPackageName(c.getPackageName());  // this installer only ever installs NodeMax itself
         if (Build.VERSION.SDK_INT >= 31) {
             sp.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);   // later updates can be silent on Android 12+
         }
@@ -229,7 +230,7 @@ final class Updater {
                     }
                     sp.edit().putLong("upd_code", i.latest).putLong("upd_tried", now).apply();
                     if (Build.VERSION.SDK_INT >= 26 && !c.getPackageManager().canRequestPackageInstalls()) {
-                        FrpcService.showNotice(c, 3, "NodeMax update ready", "Open the app and tap Update.");
+                        NodeService.showNotice(c, 3, "NodeMax update ready", "Open the app and tap Update.");
                         return;
                     }
                     install(c, download(c, i, null));

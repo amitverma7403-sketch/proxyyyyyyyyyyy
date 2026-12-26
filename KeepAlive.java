@@ -35,7 +35,7 @@ final class KeepAlive {
             return false;
         }
         try {
-            Intent i = new Intent(c, FrpcService.class).setAction(FrpcService.CHECK);
+            Intent i = new Intent(c, NodeService.class).setAction(NodeService.CHECK);
             if (Build.VERSION.SDK_INT >= 26) {
                 c.startForegroundService(i);
             } else {

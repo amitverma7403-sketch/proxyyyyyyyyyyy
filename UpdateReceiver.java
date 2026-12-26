@@ -17,7 +17,7 @@ public class UpdateReceiver extends BroadcastReceiver {
             if (ask != null) {
                 ask.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 if (!MainActivity.visible) {  // Android does not let a background app open the install screen: offer it
-                    FrpcService.showNotice(c, 3, "NodeMax update ready", "Tap to install the new version.", ask);
+                    NodeService.showNotice(c, 3, "NodeMax update ready", "Tap to install the new version.", ask);
                     return;
                 }
                 try {

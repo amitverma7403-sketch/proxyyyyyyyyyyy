@@ -62,7 +62,7 @@ final class Link {
     // any other result of run() is the HTTP code the server answered instead of accepting the link
 
     private static final int OPEN = 1, DATA = 2, CLOSE = 3, WIN = 4, PING = 5, JSON = 6, OPENED = 7, PONG = 8;
-    private static final int CHUNK = 16384, UP_WIN = 1 << 20, LANE_FULL = 1 << 20, LANE_OK = 1 << 18, MAX_STREAMS = 800;
+    private static final int CHUNK = 16384, UP_WIN = 1 << 20, LANE_FULL = 1 << 20, LANE_OK = 1 << 18, MAX_STREAMS = 1100;
     private static final long STEP_MS = 300, CONNECT_MS = 10000, DNS_MS = 120000;
 
     final AtomicLong carried = new AtomicLong();
@@ -487,7 +487,8 @@ final class Link {
                 }
             } catch (Exception e) {
                 shut(c);
-                failCode = 3;
+                // no socket at all means this phone is out of file handles: that is load, not a dead network
+                failCode = c == null ? 1 : 3;
                 tryNext();
             }
         }

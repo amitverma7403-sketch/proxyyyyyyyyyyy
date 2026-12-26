@@ -6,7 +6,7 @@ Turns an Android phone into a node: traffic from your own NodeMax server goes ou
 
 Latest APK: https://github.com/amitverma7403-sketch/proxyyyyyyyyyyy/releases/latest
 
-Install `NodeMax.apk`, sign in, tap Connect and answer "Allow" when Android asks about running in the background.
+Install `NodeMax.apk`, enter your name and mobile number, tap Connect and answer "Allow" when Android asks about running in the background.
 Later versions install from inside the app, so there is no need to uninstall anything.
 
 ## What the app does
@@ -18,7 +18,7 @@ You choose when to connect and can disconnect at any time.
 ## How it works
 
 - `Link.java`: one HTTPS connection to the server carries everything. It has no timers, so the phone sleeps when idle.
-- `FrpcService.java`: the background service. Falls back to the bundled frpc tunnel if the server has no direct link.
+- `NodeService.java`: the background service. The app contains no other programs and asks for no location, SMS, contacts or accessibility access.
 - `KeepAlive.java`: brings the service back after a swipe from recents, a crash or a reboot.
 - `Updater.java`: checks GitHub Releases through the server, verifies the file and installs it.
 - `App.java`: `COMMERCIAL = false` hides balance and payouts. The screens are still in the code.
