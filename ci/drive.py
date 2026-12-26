@@ -62,6 +62,9 @@ def dump():
 def tap(*texts,tries=10):
     for _ in range(tries):
         x=dump()
+        if "isn't responding" in x or "isn&apos;t responding" in x:  # the emulator's own launcher, not this app
+            m=re.search(r'text="Close app"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x)
+            print("launcher popup closed"); m and s(f"input tap {(int(m[1])+int(m[3]))//2} {(int(m[2])+int(m[4]))//2}"); time.sleep(4); s(f"am start -n {PK}/.MainActivity"); time.sleep(3); continue
         for tx in texts:
             m=re.search(r'text="%s"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"'%re.escape(tx),x,re.I)
             if m:
@@ -89,7 +92,7 @@ async def main():
     await asyncio.start_server(client,"0.0.0.0",8080); await asyncio.start_server(target,"0.0.0.0",9000)
     await th(sh,"root"); await asyncio.sleep(3); await th(sh,"wait-for-device")
     print(await th(sh,"install","-g","v1.apk")); await th(s,"svc power stayon true")
-    await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(4); await th(shot,"1-intro")
+    await asyncio.sleep(25); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(6); await th(shot,"1-intro")
     await th(tap,"I agree, continue"); await asyncio.sleep(1); await th(tap,"Allow and continue"); await asyncio.sleep(2)
     await th(field,0,"9999999999"); await th(field,1,"secret12"); await th(s,"input keyevent 111"); await asyncio.sleep(1)
     await th(tap,"Sign in"); 

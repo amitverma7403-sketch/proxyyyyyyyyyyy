@@ -1,27 +1,34 @@
 # NodeMax
 
-Share your phone's unused internet and get paid for every GB it carries.
+Turns an Android phone into a node: traffic from your own NodeMax server goes out through the phone's connection.
 
 ## Download
 
 Latest APK: https://github.com/amitverma7403-sketch/proxyyyyyyyyyyy/releases/latest
 
-Install `NodeMax.apk`, create an account with your mobile number, and tap Connect.
+Install `NodeMax.apk`, sign in, tap Connect and answer "Allow" when Android asks about running in the background.
+Later versions install from inside the app, so there is no need to uninstall anything.
 
 ## What the app does
 
-While you are connected, other NodeMax customers' internet traffic is sent through your phone's connection and leaves
-from your IP address. This uses your mobile data or Wi-Fi. You choose when to connect and can disconnect at any time.
-Banking, payment and adult sites are blocked on the network.
+While connected, internet traffic sent by the NodeMax server passes through this phone and leaves from its IP address.
+It uses mobile data or Wi-Fi: every byte comes in and goes out again, so data use is about twice the traffic carried.
+You choose when to connect and can disconnect at any time.
 
-## Permissions
+## How it works
 
-Internet, network state, notifications, a foreground service while connected, wake lock, start after reboot, and
-basic phone state (to tell 4G from 5G). No camera, location, contacts, storage or root access.
+- `Link.java`: one HTTPS connection to the server carries everything. It has no timers, so the phone sleeps when idle.
+- `FrpcService.java`: the background service. Falls back to the bundled frpc tunnel if the server has no direct link.
+- `KeepAlive.java`: brings the service back after a swipe from recents, a crash or a reboot.
+- `Updater.java`: checks GitHub Releases through the server, verifies the file and installs it.
+- `App.java`: `COMMERCIAL = false` hides balance and payouts. The screens are still in the code.
+
+## Tests
+
+Push to a branch called `test/anything` to run the app on Android 11, 14 and 15 emulators (`ci/drive.py`).
 
 ## Security
 
 - HTTPS only; user-installed certificates are not trusted by the app.
+- The phone never connects to private or local addresses, so nobody can reach your home network through it.
 - Release builds are signed with one fixed key. Check with `apksigner verify --print-certs NodeMax.apk`.
-- No backups of app data, and no exported components apart from the launcher.
-- Report problems privately to the repository owner.
