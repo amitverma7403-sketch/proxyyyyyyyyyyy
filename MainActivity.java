@@ -188,7 +188,7 @@ public class MainActivity extends Activity {
     // home screen views, filled by refresh()
     private TextView statusView, detailView, balanceView, todayView, totalView, rateView, payoutHint, warnText, acctView;
     private View statusDot, warnCard;
-    private TextView carriedRow, usedRow, connsRow;
+    private TextView carriedRow, usedRow, connsRow, nameRow, phoneRow;
     private View autoCard, noticeCard;
     private Button connectButton, payoutButton;
     private LinearLayout noticeBox;
@@ -365,7 +365,7 @@ public class MainActivity extends Activity {
                     }
                     code = c.getResponseCode();
                     java.io.InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
-                    String raw = in == null ? "" : FrpcService.readAll(in);
+                    String raw = in == null ? "" : NodeService.readAll(in);
                     if (code >= 400) {
                         msg = "The server answered with an error (" + code + "). Try again.";
                         try {
@@ -480,7 +480,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         visible = true;
-        if (enabled() && !FrpcService.running) {
+        if (enabled() && !NodeService.running) {
             KeepAlive.start(this);  // the phone stopped it: opening the app is enough to bring it back
         }
         ui.removeCallbacks(tick);
@@ -538,7 +538,6 @@ public class MainActivity extends Activity {
                 "You are in control. Tap Disconnect at any time and nothing runs.",
                 "Banking, payment and adult sites are blocked on the network.",
                 "To run the service the app sends NodeMax your phone model, Android version, battery level, network type, carrier and IP address.",
-                "If you allow it, the app reads your approximate location (about 1 km) once an hour while sharing is on, so NodeMax knows which city and state your connection exits from. It is never tracked continuously.",
                 "The app does not read your contacts, messages, photos or files."};
         for (String p : points) {
             TextView t = text("•  " + p, 15, TEXT, false);
@@ -572,7 +571,6 @@ public class MainActivity extends Activity {
         LinearLayout c = card();
         String[] points = {
                 "Notifications: the \"sharing is on\" notice while the app runs, plus service messages.",
-                "Approximate location (optional): read once an hour while sharing is on and rounded to about 1 km, so NodeMax knows which city and state your connection exits from. Never tracked continuously.",
                 "Internet and running in the background: needed to carry traffic, and only after you tap Connect. Tap Disconnect and nothing runs."};
         for (String p : points) {
             TextView tv = text("•  " + p, 15, TEXT, false);
@@ -606,9 +604,6 @@ public class MainActivity extends Activity {
             need.add("android.permission.POST_NOTIFICATIONS");
             sp.edit().putBoolean("asked_notify", true).apply();
         }
-        if (checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") != 0) {
-            need.add("android.permission.ACCESS_COARSE_LOCATION");
-        }
         if (need.isEmpty()) {
             afterPermissions();
         } else {
@@ -626,6 +621,10 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------- 2. sign in / create account
     private void showAuth() {
+        if (!App.COMMERCIAL) {
+            showJoin();
+            return;
+        }
         screen = "auth";
         header(signUp ? "Create your account" : "Sign in", signUp ? "Your mobile number is your login. No OTP needed." : "Use your mobile number and password.");
         LinearLayout c = card();
@@ -688,6 +687,178 @@ public class MainActivity extends Activity {
         if (signUp || sp.getBoolean("signup_open", true)) {
             page.addView(other);
         }
+    }
+
+    // ------------------------------------------------------- 2b. personal use: just a name and a number
+    private String simNumber = "";      // the number Android says is on this phone's SIM, if the person picked it
+    private EditText joinPhone;
+    private TextView joinHint;
+
+    private static String tenDigits(String s) {
+        String d = s == null ? "" : s.replaceAll("\\D", "");
+        return d.length() > 10 ? d.substring(d.length() - 10) : d;
+    }
+
+    private void showJoin() {
+        screen = "auth";
+        header("Who uses this phone?", "Your name and mobile number. No password.");
+        LinearLayout c = card();
+        final EditText name = field("Your name", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PERSON_NAME | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        name.setText(sp.getString("my_name", ""));
+        joinPhone = field("Mobile number (10 digits)", InputType.TYPE_CLASS_PHONE);
+        joinPhone.setText(sp.getString("my_phone", ""));
+        c.addView(name);
+        c.addView(joinPhone);
+        joinHint = text("", 14, MUTE, false);
+        joinHint.setPadding(0, dp(8), 0, 0);
+        c.addView(joinHint);
+        Button pick = button("Use this phone's SIM number", 1);
+        pick.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                askSimNumber(true);
+            }
+        });
+        c.addView(pick);
+        final TextView err = text("", 14, BAD, false);
+        err.setPadding(0, dp(8), 0, 0);
+        c.addView(err);
+        final Button go = button("Continue", 0);
+        c.addView(go);
+        page.addView(c);
+        go.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String n = name.getText().toString().trim(), p = tenDigits(joinPhone.getText().toString());
+                if (n.length() < 2) {
+                    err.setText("Enter your name.");
+                } else if (!p.matches("[6-9][0-9]{9}") && !BuildConfig.TEST) {
+                    err.setText("Enter a 10 digit mobile number.");
+                } else {
+                    err.setText("");
+                    checkSameNumber(n, p, err, go);
+                }
+            }
+        });
+    }
+
+    /** Asks Google Play services for this phone's SIM number. The person picks it in Android's own window. */
+    private void askSimNumber(final boolean asked) {
+        try {
+            com.google.android.gms.auth.api.identity.Identity.getSignInClient(this)
+                    .getPhoneNumberHintIntent(com.google.android.gms.auth.api.identity.GetPhoneNumberHintIntentRequest.builder().build())
+                    .addOnSuccessListener(new com.google.android.gms.tasks.OnSuccessListener<android.app.PendingIntent>() {
+                        @Override
+                        public void onSuccess(android.app.PendingIntent pi) {
+                            try {
+                                startIntentSenderForResult(pi.getIntentSender(), 9, null, 0, 0, 0);
+                            } catch (Exception e) {
+                                noSimNumber(asked);
+                            }
+                        }
+                    })
+                    .addOnFailureListener(new com.google.android.gms.tasks.OnFailureListener() {
+                        @Override
+                        public void onFailure(Exception e) {
+                            noSimNumber(asked);
+                        }
+                    });
+        } catch (Throwable e) {
+            noSimNumber(asked);
+        }
+    }
+
+    private void noSimNumber(boolean asked) {
+        if (asked && joinHint != null) {
+            joinHint.setText("This phone does not share its SIM number. Type it instead.");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != 9 || data == null) {
+            return;
+        }
+        try {
+            String n = tenDigits(com.google.android.gms.auth.api.identity.Identity.getSignInClient(this).getPhoneNumberFromIntent(data));
+            if (n.length() == 10) {
+                simNumber = n;
+                joinPhone.setText(n);
+                joinHint.setText("This is the number of the SIM in this phone.");
+            }
+        } catch (Throwable e) {
+            noSimNumber(true);
+        }
+    }
+
+    /** If we know the SIM's number and another one was typed, ask which is right before going on. */
+    private void checkSameNumber(final String name, final String phone, final TextView err, final Button go) {
+        if (simNumber.length() == 0 || simNumber.equals(phone)) {
+            join(name, phone, false, err, go);
+            return;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Different number")
+                .setMessage("The SIM in this phone is " + simNumber + ", but you typed " + phone + ".")
+                .setNegativeButton("Keep " + phone, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        join(name, phone, false, err, go);
+                    }
+                })
+                .setPositiveButton("Use " + simNumber, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        joinPhone.setText(simNumber);
+                        join(name, simNumber, false, err, go);
+                    }
+                }).show();
+    }
+
+    private void join(final String name, final String phone, final boolean confirm, final TextView err, final Button go) {
+        if (busy) {
+            return;
+        }
+        JSONObject b = new JSONObject();
+        try {
+            b.put("name", name);
+            b.put("phone", phone);
+            b.put("device_uid", deviceUid());
+            b.put("model", Build.MANUFACTURER + " " + Build.MODEL);
+            b.put("sim", simNumber.length() == 0 ? "unknown" : simNumber.equals(phone) ? "same" : "different");
+            b.put("confirm", confirm);
+        } catch (Exception ignored) {
+        }
+        busy = true;
+        go.setText("Please wait...");
+        api("POST", "/app/api/join", b, new Done() {
+            @Override
+            public void ok(JSONObject r) {
+                busy = false;
+                go.setText("Continue");
+                if (r.optBoolean("exists")) {
+                    new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Number already in use")
+                            .setMessage("+91 " + phone + " is already used on another phone. Add this phone to the same person?")
+                            .setNegativeButton("Change number", null)
+                            .setPositiveButton("Yes, same person", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface d, int which) {
+                                    join(name, phone, true, err, go);
+                                }
+                            }).show();
+                    return;
+                }
+                sp.edit().putString("mtoken", r.optString("token")).putString("my_name", name).putString("my_phone", phone).apply();
+                showHome();
+            }
+
+            @Override
+            public void fail(int code, String msg) {
+                busy = false;
+                go.setText("Continue");
+                err.setText(code == 404 ? "The server needs an update first. Run update.sh on the VPS." : msg);
+            }
+        });
     }
 
     // ------------------------------------------------------- 3. home
@@ -804,10 +975,18 @@ public class MainActivity extends Activity {
 
         // account
         LinearLayout a = card();
-        a.addView(text("Account", 16, TEXT, true));
+        a.addView(text(App.COMMERCIAL ? "Account" : "This phone", 16, TEXT, true));
+        if (!App.COMMERCIAL) {
+            nameRow = row(a, "Name", true);
+            phoneRow = row(a, "Mobile number", true);
+            row(a, "Model", true).setText(Build.MANUFACTURER + " " + Build.MODEL);
+            row(a, "Android", false).setText(Build.VERSION.RELEASE);
+        }
         acctView = text("", 14, MUTE, false);
         acctView.setPadding(0, dp(6), 0, 0);
-        a.addView(acctView);
+        if (App.COMMERCIAL) {
+            a.addView(acctView);
+        }
         TextView ver = text("Version " + appVersion(this) + " (build " + Updater.myCode(this) + ")", 13, MUTE, false);
         ver.setPadding(0, dp(6), 0, 0);
         a.addView(ver);
@@ -1126,17 +1305,17 @@ public class MainActivity extends Activity {
             return;
         }
         boolean on = enabled();
-        String st = FrpcService.status;
+        String st = NodeService.status;
         boolean live = on && "Connected".equals(st);
         statusView.setText(!on ? "Not connected" : live ? "Connected" : st.startsWith("Stopped") ? "Connecting..." : st);
         statusDot.setBackground(shape(live ? GOOD : on ? WARN : MUTE, 0, 5));
-        String via = "wifi".equals(FrpcService.networkType) ? "Wi-Fi" : "mobile".equals(FrpcService.networkType) ? "mobile data" : "this network";
+        String via = "wifi".equals(NodeService.networkType) ? "Wi-Fi" : "mobile".equals(NodeService.networkType) ? "mobile data" : "this network";
         detailView.setText(!on ? "Tap Connect to use this phone as a node."
-                : live ? "On " + via + ", IP " + FrpcService.publicIp
+                : live ? "On " + via + ", IP " + NodeService.publicIp
                 : "Trying to reach NodeMax...");
-        Link lk = FrpcService.link;
-        carriedRow.setText(on ? data(FrpcService.carriedToday + (lk == null ? 0 : Math.max(0, lk.carried.get() - FrpcService.carriedAt))) : "-");
-        long[] used = FrpcService.meter(this);
+        Link lk = NodeService.link;
+        carriedRow.setText(on ? data(NodeService.carriedToday + (lk == null ? 0 : Math.max(0, lk.carried.get() - NodeService.carriedAt))) : "-");
+        long[] used = NodeService.meter(this);
         usedRow.setText(data(used[0] + used[1]));
         connsRow.setText(lk == null ? "-" : String.valueOf(lk.active.get()));
         if (!busy) {
@@ -1173,6 +1352,10 @@ public class MainActivity extends Activity {
         payoutButton.setEnabled(can);
         payoutButton.setAlpha(can ? 1f : 0.45f);
         String nm = me.optString("name", "");
+        if (!App.COMMERCIAL) {
+            nameRow.setText(nm.length() > 0 && !"null".equals(nm) ? nm : "-");
+            phoneRow.setText("+91 " + me.optString("phone"));
+        }
         acctView.setText((nm.length() > 0 && !"null".equals(nm) ? nm + ", " : "") + "+91 " + me.optString("phone")
                 + (App.COMMERCIAL ? "\nPaid so far: " + rupees(me.optLong("paid_paise")) : ""));
         noticeBox.removeAllViews();
@@ -1248,7 +1431,7 @@ public class MainActivity extends Activity {
         if (code == 7) {
             connect();
         } else if (code == 8) {
-            afterPermissions();  // granted or not, the app carries on: location is optional
+            afterPermissions();  // granted or not, the app carries on
         }
     }
 
@@ -1270,7 +1453,7 @@ public class MainActivity extends Activity {
                 sp.edit().putString("panel", panel.length() > 0 ? panel : App.SERVER).putString("token", r.optString("token"))
                         .putBoolean("enabled", true).apply();
                 try {
-                    Intent svc = new Intent(MainActivity.this, FrpcService.class);
+                    Intent svc = new Intent(MainActivity.this, NodeService.class);
                     if (Build.VERSION.SDK_INT >= 26) {
                         startForegroundService(svc);
                     } else {
@@ -1305,10 +1488,10 @@ public class MainActivity extends Activity {
         sp.edit().putBoolean("enabled", false).apply();
         KeepAlive.off(this);
         try {
-            stopService(new Intent(this, FrpcService.class));
+            stopService(new Intent(this, NodeService.class));
         } catch (Throwable ignored) {
         }
-        FrpcService.status = "Stopped";
+        NodeService.status = "Stopped";
     }
 
     private void openBatterySettings() {
@@ -1376,7 +1559,9 @@ public class MainActivity extends Activity {
         box.addView(text("Your account, this phone's connection and your history are removed for good. "
                 + (App.COMMERCIAL ? "Any balance you have not been paid is lost, so ask for your payout first." : ""), 14, MUTE, false));
         final EditText pw = field("Your password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        box.addView(pw);
+        if (App.COMMERCIAL) {
+            box.addView(pw);
+        }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Delete my account").setView(box)
                 .setNegativeButton("Keep my account", null)
                 .setPositiveButton("Delete", new DialogInterface.OnClickListener() {
@@ -1385,6 +1570,7 @@ public class MainActivity extends Activity {
                         JSONObject b = new JSONObject();
                         try {
                             b.put("password", pw.getText().toString());
+                            b.put("confirm", true);
                         } catch (Exception ignored) {
                         }
                         api("POST", "/app/api/delete", b, new Done() {
@@ -1408,17 +1594,17 @@ public class MainActivity extends Activity {
         b.append("NodeMax ").append(appVersion(this)).append("\n");
         b.append("Phone: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append(", Android ").append(Build.VERSION.RELEASE).append("\n");
         b.append("Sharing switched on: ").append(enabled()).append("\n");
-        b.append("Status: ").append(FrpcService.status).append("\n");
-        b.append("Network: ").append(FrpcService.networkType).append(", IP ").append(FrpcService.publicIp).append("\n");
-        Link l = FrpcService.link;
+        b.append("Status: ").append(NodeService.status).append("\n");
+        b.append("Network: ").append(NodeService.networkType).append(", IP ").append(NodeService.publicIp).append("\n");
+        Link l = NodeService.link;
         b.append("Link: ").append(l != null && l.up ? "direct, " + l.active.get() + " open, " + l.opened.get() + " done, last heard "
-                + (System.currentTimeMillis() - l.lastRx) / 1000 + " s ago" : FrpcService.viaFrp ? "older tunnel" : "down").append("\n");
+                + (System.currentTimeMillis() - l.lastRx) / 1000 + " s ago" : "down").append("\n");
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             b.append("Battery optimisation off: ").append(pm.isIgnoringBatteryOptimizations(getPackageName())).append("\n");
         } catch (Throwable ignored) {
         }
-        b.append("Tunnel: ").append(FrpcService.lastLog).append("\n");
+        b.append("Tunnel: ").append(NodeService.lastLog).append("\n");
         String crash = crashText(this);
         if (crash != null) {
             b.append("\nLast crash:\n").append(crash).append("\n");

@@ -10,8 +10,6 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
-import android.location.Location;
-import android.location.LocationManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -40,25 +38,20 @@ import java.net.URL;
  * Runs while the person has tapped Connect. It keeps this phone linked to the NodeMax server through Link: one quiet
  * connection that the server uses for traffic, status questions and messages. Nothing in here wakes the phone on a
  * timer except a safety check every 15 minutes (KeepAlive).
- * If the server is older and has no direct link, it falls back to the bundled frpc tunnel program with a check-in.
  */
-public class FrpcService extends Service {
+public class NodeService extends Service {
     static volatile String status = "Stopped";
     static volatile String publicIp = "-";
     static volatile String networkType = "-";
     static volatile String lastLog = "";
     static final String CHECK = "check";          // nudge from KeepAlive
     static volatile Link link = null;             // the direct link while it is running
-    static volatile boolean viaFrp = false;       // true while the older tunnel is in use
     static volatile long carriedToday = 0;        // traffic carried today, counted by the server
     static volatile long carriedAt = 0;           // Link.carried when the server last said so
-    static volatile int hbSecs = 45;              // check-in interval of the older tunnel, set by the server
     static volatile String wakeMode = "auto";     // auto: awake only while traffic moves (or on the charger) | always | never
     static volatile boolean chargingNow = false;
     static volatile boolean netOk = true;         // last known real internet state
     static volatile boolean running = false;
-    private static String cachedIp = null;
-    private static long cachedIpAt = 0;
 
     private static final String CHANNEL = "node";
     private volatile boolean stopped = false;
@@ -69,8 +62,6 @@ public class FrpcService extends Service {
     private Network net;                          // the network the link was opened on
     private volatile long wokeAt = 0;
     private boolean alerted = false;
-    private Process frpc;
-    private String cfgHash = "";
     private PowerManager.WakeLock wake;
     private WifiManager.WifiLock wifiLock;
 
@@ -125,7 +116,7 @@ public class FrpcService extends Service {
                 }
             } catch (Throwable ignored) {
             }
-            hbSecs = sp.getInt("hb_secs", 45);
+            new java.io.File(getFilesDir(), "frpc.toml").delete();  // left by app versions before 3.1
             wakeMode = sp.getString("wake", "auto");
             applyWake();
             watchNetwork();
@@ -161,7 +152,6 @@ public class FrpcService extends Service {
         if (KeepAlive.wanted(this)) {
             KeepAlive.alarm(this, 2000);  // Android is taking the service down, not the person: come back
         }
-        stopFrpc();
         try {
             if (wake != null && wake.isHeld()) {
                 wake.release();
@@ -239,7 +229,7 @@ public class FrpcService extends Service {
         netCb = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network n) {
-                meter(FrpcService.this);
+                meter(NodeService.this);
                 boolean moved = net != null && !net.equals(n);
                 net = n;
                 if (moved) {
@@ -251,7 +241,7 @@ public class FrpcService extends Service {
             @Override
             public void onLost(Network n) {
                 if (n.equals(net)) {
-                    meter(FrpcService.this);
+                    meter(NodeService.this);
                     net = null;
                     netOk = false;
                     dropLink();
@@ -345,7 +335,7 @@ public class FrpcService extends Service {
         @Override
         public String report() {
             try {
-                return info(getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE), false).toString();
+                return info(getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)).toString();
             } catch (Exception e) {
                 return "{}";
             }
@@ -367,8 +357,7 @@ public class FrpcService extends Service {
         String panel = sp.getString("panel", "");
         String token = sp.getString("token", "");
         status = "Connecting...";
-        int wait = 1, refused = 0, failed = 0;
-        long frpUntil = 0;
+        int wait = 1, failed = 0;
         while (!stopped) {
             try {
                 if (!hasNetwork()) {
@@ -376,13 +365,6 @@ public class FrpcService extends Service {
                     say("No internet");
                     pause(10 * 60000L);
                     wait = 1;
-                    continue;
-                }
-                if (System.currentTimeMillis() < frpUntil) {
-                    if (!frpRound(sp, panel, token)) {
-                        return;
-                    }
-                    pause(hbSecs * 1000L);
                     continue;
                 }
                 stayAwake(30000);
@@ -400,7 +382,7 @@ public class FrpcService extends Service {
                     return;
                 }
                 if (r == Link.LOST) {
-                    refused = failed = 0;
+                    failed = 0;
                     if (System.currentTimeMillis() - t0 > 30000) {
                         wait = 1;
                     }
@@ -409,11 +391,8 @@ public class FrpcService extends Service {
                         alerted = true;
                         alertNoInternet();
                     }
-                } else if (r == 404 || ++refused >= 6) {  // server without the direct link: use the older tunnel for a while
-                    refused = 0;
-                    frpUntil = System.currentTimeMillis() + 30 * 60000L;
-                    MainActivity.note(this, "no direct link (" + r + "), using the older tunnel");
-                    continue;
+                } else {  // reached the server, but it did not accept the link (being updated, or missing the nginx rule)
+                    MainActivity.note(this, "server answered " + r);
                 }
                 say("Reconnecting...");
             } catch (Throwable e) {
@@ -458,10 +437,6 @@ public class FrpcService extends Service {
                 Updater.background(this, true);
                 return;
             }
-            if (viaFrp) {
-                stopFrpc();
-                viaFrp = false;
-            }
             settings(m);
             carriedAt = l.carried.get();
             carriedToday = m.optLong("carried_today", carriedToday);
@@ -481,9 +456,8 @@ public class FrpcService extends Service {
         SharedPreferences sp = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
         String panel = sp.getString("panel", ""), token = sp.getString("token", "");
         MainActivity.markCrashSent(this);  // the server has the crash report now
-        hbSecs = Math.max(10, Math.min(120, hb.optInt("hb_secs", hbSecs)));
         wakeMode = hb.optString("wake", wakeMode);
-        sp.edit().putInt("hb_secs", hbSecs).putString("wake", wakeMode).apply();
+        sp.edit().putString("wake", wakeMode).apply();
         applyWake();
         JSONArray cmds = hb.optJSONArray("commands");
         for (int i = 0; cmds != null && i < cmds.length(); i++) {
@@ -503,102 +477,6 @@ public class FrpcService extends Service {
             } catch (Exception e) {
                 MainActivity.note(this, "notice ack: " + e);
             }
-        }
-    }
-
-    /** One check-in with the older frpc tunnel. Returns false when the server no longer knows this phone. */
-    private boolean frpRound(SharedPreferences sp, String panel, String token) {
-        stayAwake(20000);
-        try {
-            viaFrp = true;
-            JSONObject hb = new JSONObject(http("POST", panel + "/agent/heartbeat", token, info(sp, true).toString()));
-            String hash = hb.getString("cfg_hash");
-            if (!hash.equals(cfgHash) || !frpcAlive()) {
-                startFrpc(panel, token);
-                cfgHash = hash;
-            }
-            settings(hb);
-            if (!"never".equals(wakeMode)) {
-                synchronized (this) {
-                    wake.acquire();  // this tunnel drops if the phone sleeps
-                }
-            }
-            say(frpcAlive() ? "Connected" : "Tunnel program not running");
-            Updater.background(this, false);
-        } catch (Exception e) {
-            if (String.valueOf(e.getMessage()).contains("HTTP 401")) {
-                removed(sp);
-                return false;
-            }
-            MainActivity.note(this, "check-in: " + e);
-            say(netOk ? "Reconnecting..." : "No internet");
-        }
-        return true;
-    }
-
-    // ----------------------------------------------------------------- frpc
-    private boolean frpcAlive() {
-        if (frpc == null) {
-            return false;
-        }
-        try {
-            frpc.exitValue();
-            return false;
-        } catch (IllegalThreadStateException e) {
-            return true;
-        }
-    }
-
-    private void startFrpc(String panel, String token) throws Exception {
-        stopFrpc();
-        String toml = http("GET", panel + "/agent/frpc.toml", token, null);
-        File cfg = new File(getFilesDir(), "frpc.toml");
-        cfg.setReadable(false, false);  // holds the device token: owner only
-        cfg.setReadable(true, true);
-        FileOutputStream fo = new FileOutputStream(cfg);
-        try {
-            fo.write(toml.getBytes("UTF-8"));
-        } finally {
-            fo.close();
-        }
-        File bin = new File(getApplicationInfo().nativeLibraryDir, "libfrpc.so");
-        if (!bin.exists()) {
-            throw new Exception("tunnel program missing for this phone's CPU");
-        }
-        // Every proxied connection costs the tunnel program two file handles, and some phones start apps with a low
-        // limit (1024). Raise it to the most the phone allows before starting; fall back to a plain start if there is no shell.
-        ProcessBuilder pb;
-        if (new File("/system/bin/sh").exists()) {
-            pb = new ProcessBuilder("/system/bin/sh", "-c",
-                    "ulimit -n $(ulimit -Hn) 2>/dev/null; exec \"$0\" \"$@\"",
-                    bin.getAbsolutePath(), "-c", cfg.getAbsolutePath());
-        } else {
-            pb = new ProcessBuilder(bin.getAbsolutePath(), "-c", cfg.getAbsolutePath());
-        }
-        pb.directory(getFilesDir());
-        pb.redirectErrorStream(true);
-        final Process p = pb.start();
-        frpc = p;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-                    String line;
-                    while ((line = r.readLine()) != null) {
-                        lastLog = line;
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        }, "frpc-log").start();
-    }
-
-    private void stopFrpc() {
-        if (frpc != null) {
-            frpc.destroy();
-            frpc = null;
-            cfgHash = "";
         }
     }
 
@@ -667,80 +545,9 @@ public class FrpcService extends Service {
         }
     }
 
-    // ------------------------------------------------------------- location
-    static volatile double locLat = 0, locLon = 0;
-    static volatile long locAt = 0;
-
-    private void storeLocation(Location l) {
-        if (l == null) {
-            return;
-        }
-        locLat = Math.round(l.getLatitude() * 100.0) / 100.0;  // two decimals is about 1 km: city level, not a street
-        locLon = Math.round(l.getLongitude() * 100.0) / 100.0;
-        locAt = System.currentTimeMillis();
-    }
-
-    /** One position fix per hour, only while sharing is on and only if the person allowed location. */
-    private void maybeLocate(SharedPreferences sp) {
-        long now = System.currentTimeMillis();
-        if (now - sp.getLong("loc_try", 0) < 3600000L) {
-            return;
-        }
-        if (checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") != 0) {
-            return;
-        }
-        sp.edit().putLong("loc_try", now).apply();
-        try {
-            LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) {
-                return;
-            }
-            String prov = lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) ? LocationManager.NETWORK_PROVIDER
-                    : (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER) ? LocationManager.PASSIVE_PROVIDER : null);
-            if (prov == null) {
-                return;
-            }
-            Location last = lm.getLastKnownLocation(prov);
-            if (last != null && now - last.getTime() < 3600000L) {
-                storeLocation(last);
-            } else if (Build.VERSION.SDK_INT >= 30) {
-                lm.getCurrentLocation(prov, null, getMainExecutor(), new java.util.function.Consumer<Location>() {
-                    @Override
-                    public void accept(Location l) {
-                        storeLocation(l);
-                    }
-                });
-            } else {
-                storeLocation(last);
-            }
-        } catch (Throwable e) {
-            MainActivity.note(this, "location: " + e);
-        }
-    }
-
     // ----------------------------------------------------------------- info
-    private synchronized JSONObject info(SharedPreferences sp, boolean needIp) throws Exception {
+    private synchronized JSONObject info(SharedPreferences sp) throws Exception {
         JSONObject o = new JSONObject();
-        long nowMs = System.currentTimeMillis();
-        if (needIp && (cachedIp == null || nowMs - cachedIpAt > 600000L)) {  // on the direct link the server sees the address itself
-            String fresh = fetchPublicIp();
-            if (fresh != null) {
-                cachedIp = fresh;
-                cachedIpAt = nowMs;
-            }
-        }
-        if (needIp && cachedIp != null) {
-            publicIp = cachedIp;
-            o.put("ip", cachedIp);
-        }
-        maybeLocate(sp);
-        if (locAt > 0) {  // approximate position (about 1 km), refreshed at most once an hour
-            JSONObject l = new JSONObject();
-            l.put("lat", locLat);
-            l.put("lon", locLon);
-            l.put("at", locAt);
-            o.put("loc", l);
-        }
         o.put("app_ver", MainActivity.appVersion(this));
         long[] used = meter(this);
         o.put("net", new JSONObject().put("day", getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getString("m_day", ""))
@@ -879,18 +686,6 @@ public class FrpcService extends Service {
         return "unknown";
     }
 
-    private static String fetchPublicIp() {
-        try {
-            HttpURLConnection c = (HttpURLConnection) new URL("https://api.ipify.org").openConnection();
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(8000);
-            String s = readAll(c.getInputStream()).trim();
-            return s.length() > 64 ? s.substring(0, 64) : s;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
     // ----------------------------------------------------------------- http
     static String http(String method, String url, String token, String body) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
@@ -936,14 +731,6 @@ public class FrpcService extends Service {
         Notification n = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 29) {
             int type = Build.VERSION.SDK_INT >= 34 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE : ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-            if (checkSelfPermission("android.permission.ACCESS_COARSE_LOCATION") == 0) {
-                try {  // the location type lets the hourly position fix run while the app is closed
-                    startForeground(1, n, type | ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-                    return;
-                } catch (Throwable e) {
-                    MainActivity.note(this, "foreground with location: " + e);  // started from the background: carry on without it
-                }
-            }
             startForeground(1, n, type);
         } else {
             startForeground(1, n);

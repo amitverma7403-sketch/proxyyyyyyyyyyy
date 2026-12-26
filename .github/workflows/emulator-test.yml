@@ -35,6 +35,7 @@ jobs:
             cp app/build/outputs/apk/direct/release/app-direct-release.apk ci/v$v.apk
           done
           ls -la ci
+          A=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1); $A/aapt2 dump permissions ci/v1.apk; unzip -l ci/v1.apk | grep "lib/" || echo "no native programs inside"
       - name: KVM
         run: |
           which convert || (sudo apt-get update -q && sudo apt-get install -yq imagemagick) >/dev/null

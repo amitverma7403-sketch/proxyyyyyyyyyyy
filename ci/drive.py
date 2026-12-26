@@ -36,7 +36,7 @@ async def client(r,w):
         if u.startswith("/v"): b=open(u[1:].split("?")[0],"rb").read(); ct="application/octet-stream"
         else:
             ct="application/json"
-            j={"/app/api/config":{"rate_paise":1500,"signup":True},"/app/api/login":{"token":"m"},"/app/api/me":{"name":"Test","phone":"9999999999","notices":[]},"/app/api/connect":{"panel":"","token":"tok1"}}.get(u.split("?")[0],{})
+            j={"/app/api/config":{"rate_paise":1500,"signup":True},"/app/api/join":{"token":"m"},"/app/api/me":{"name":"Test","phone":"9999999999","notices":[]},"/app/api/connect":{"panel":"","token":"tok1"}}.get(u.split("?")[0],{})
             if u.startswith("/app/api/version"): j=VER
             b=json.dumps(j).encode()
         w.write(f"HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {len(b)}\r\nConnection: close\r\n\r\n".encode()+b); await w.drain()
@@ -94,13 +94,11 @@ async def main():
     print(await th(sh,"install","-g","v1.apk")); await th(s,"svc power stayon true")
     await asyncio.sleep(25); await th(s,f"am start -n {PK}/.MainActivity"); await asyncio.sleep(6); await th(shot,"1-intro")
     await th(tap,"I agree, continue"); await asyncio.sleep(1); await th(tap,"Allow and continue"); await asyncio.sleep(2)
-    await th(field,0,"9999999999"); await th(field,1,"secret12"); await th(s,"input keyevent 111"); await asyncio.sleep(1)
-    await th(tap,"Sign in"); 
-    # heading and button share the text: tap the last one
-    def signin():
-        x=dump(); m=list(re.finditer(r'text="Sign in"[^>]*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',x))
-        if m: a,b,c,d=map(int,m[-1].groups()); s(f"input tap {(a+c)//2} {(b+d)//2}")
-    await th(signin); await asyncio.sleep(3); await th(shot,"2-home"); await th(tap,"Connect"); await asyncio.sleep(4)
+    await th(field,0,"Amit"); await th(field,1,"9999999999"); await th(s,"input keyevent 111"); await asyncio.sleep(1)
+    await th(shot,"1b-join"); await th(tap,"Use this phone&apos;s SIM number","Use this phone's SIM number"); await asyncio.sleep(6); await th(shot,"1c-sim"); print("sim window:",re.findall(r'text="([^"]+)"',await th(dump))[:14])
+    x=await th(dump)
+    if "Continue" not in x or "Who uses" not in x: await th(s,"input keyevent 4"); await asyncio.sleep(2)
+    await th(tap,"Continue"); await asyncio.sleep(3); await th(shot,"2-home"); await th(tap,"Connect"); await asyncio.sleep(4)
     await th(shot,"3-battery"); ok("battery question shown",bool(await th(tap,"Allow","ALLOW")))
     ok("link up",await until(lambda:P.cur,20)); await asyncio.sleep(3); print("report",json.dumps(P.reports[-1:]))
     ok("traffic",(r:=await fetch()).startswith("ok"),r); await asyncio.sleep(2); await th(shot,"4-connected")

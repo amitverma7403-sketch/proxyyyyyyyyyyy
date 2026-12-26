@@ -34,11 +34,11 @@ public class PushService extends FirebaseMessagingService {
                 id = Integer.parseInt(String.valueOf(d.get("notice_id")));
             } catch (Exception ignored) {
             }
-            FrpcService.showNotice(this, 1000 + id, title, body == null ? "" : body);
+            NodeService.showNotice(this, 1000 + id, title, body == null ? "" : body);
             SharedPreferences sp = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
             String panel = sp.getString("panel", ""), token = sp.getString("token", "");
             if (id > 0 && panel.length() > 0 && token.length() > 0) {
-                FrpcService.http("POST", panel + "/agent/notice_ack", token,
+                NodeService.http("POST", panel + "/agent/notice_ack", token,
                         new JSONObject().put("ids", new JSONArray().put(id)).toString());
             }
         } catch (Throwable e) {
